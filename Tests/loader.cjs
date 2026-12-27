@@ -4,12 +4,16 @@ const {crc32}=require('node:zlib');
 const trace=JSON.parse(fs.readFileSync('work/trace.json'));
 const image=fs.readFileSync('work/release/MSX/JOYMEGA.JM3');
 const size=0x2400,meta=0x6c00;
-const original=Buffer.alloc(32768,255);
-for(const line of fs.readFileSync('work/release/ISP/FACTORY.HEX','ascii').trim().split(/\r?\n/)){
-  const row=Buffer.from(line.slice(1),'hex');
-  assert.equal(row.reduce((x,y)=>x+y,0)%256,0);
-  if(!row[3])row.copy(original,row.readUInt16BE(1),4,4+row[0]);
+function factory(path){
+  const flash=Buffer.alloc(32768,255);
+  for(const line of fs.readFileSync(path,'ascii').trim().split(/\r?\n/)){
+    const row=Buffer.from(line.slice(1),'hex');
+    assert.equal(row.reduce((x,y)=>x+y,0)%256,0);
+    if(!row[3])row.copy(flash,row.readUInt16BE(1),4,4+row[0]);
+  }
+  return flash;
 }
+const original=factory('work/release/ISP/FACTORY.HEX');
 function crc(buf){
   let c=65535;
   for(let b of buf){
@@ -111,13 +115,13 @@ recovery.send(request(6),5);
 for(let i=1;i<=74;i++)recovery.send(trace[i]);
 assert.deepEqual(recovery.flash,original);
 console.log('SPM failure and installation without a valid slot OK');
-const old=Buffer.from(original);
-old[50]^=1;old[size+50]^=1;
-old[meta+6]=0;
-old.writeUInt32LE(crc32(old.subarray(0,size)),meta+10);
-for(const i of [14,21])old.writeUInt16LE(crc(old.subarray(meta,meta+i)),meta+i);
+const prev=process.argv[2]||'1.2';
+assert.ok(['1.0','1.1','1.2'].includes(prev));
+const old=factory('dist/'+prev+'/ISP/FACTORY.HEX');
+assert.deepEqual(old.subarray(0x7000),original.subarray(0x7000));
+assert.deepEqual(old.subarray(0,size),fs.readFileSync('dist/'+prev+'/MSX/JOYMEGA.JM3').subarray(16));
 const s=machine(old);
-assert.equal(s.send(trace[0])[8],0);
+assert.deepEqual([...s.send(trace[0]).subarray(8,10)],prev.split('.').map(Number));
 s.send(trace[1]);
 s.send(trace[2]);
 s.send(trace[2]);
@@ -143,7 +147,8 @@ assert.deepEqual(machine(s.flash,'normal').flash.subarray(0,size),old.subarray(0
 console.log('Interrupted transfer and duplicate page OK');
 for(let i=3;i<74;i++)s.send(trace[i]);
 const ack=s.send(trace[74]);
-assert.equal(ack[8],1);assert.equal(ack[15],1);
+assert.deepEqual([...ack.subarray(8,10)],[1,3]);assert.equal(ack[15],1);
+assert.equal(ack.readUInt32LE(10),image.readUInt32LE(10));
 assert.deepEqual(s.flash.subarray(0,size),image.subarray(16));
 assert.deepEqual(s.flash.subarray(0x7000),original.subarray(0x7000));
 assert.deepEqual(machine(s.cut(),'normal').flash,s.flash);
@@ -152,7 +157,8 @@ assert.deepEqual(machine(corrupt,'normal').flash.subarray(0,size),old.subarray(0
 console.log('72 Z80 pages, commit, repair after simulated reset during copy, damaged slot OK');
 const rollback=machine(s.flash);
 const out=rollback.send(request(5));
-assert.equal(out[8],0);assert.equal(out[15],0);
+assert.deepEqual([...out.subarray(8,10)],prev.split('.').map(Number));assert.equal(out[15],0);
+assert.equal(out.readUInt32LE(10),crc32(old.subarray(0,size)));
 assert.deepEqual(rollback.flash.subarray(0,size),old.subarray(0,size));
 s.send(trace[75]);s.us(15000);assert.equal(s.c.pc,0);
-console.log('Rollback and RUN OK');
+console.log('Factory '+prev+' -> 1.3, rollback to '+prev+' and RUN OK');

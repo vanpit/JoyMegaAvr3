@@ -11,6 +11,9 @@ env = {}
 exec(Path(skoolkit.simulator.__file__).read_text(encoding="utf-8").replace("> 0x3FFF", ">= 0"),env)
 com = Path('work/JMFLASH.COM').read_bytes()
 image = Path('work/release/MSX/JOYMEGA.JM3').read_bytes()
+previous = Path('dist/1.2/MSX/JOYMEGA.JM3').read_bytes()
+version = f'{image[6]}.{image[7]}'
+assert version=='1.3' and previous[6:8]==bytes([1,2])
 
 def frame(b):
     return b+struct.pack('<H',binascii.crc_hqx(b,65535))
@@ -113,7 +116,7 @@ class PSG:
             assert self.packet[2]!=self.commit_sid
         if cmd==5:
             assert self.backup
-            self.img=image[:6]+bytes([0,99])+image[8:]
+            self.img=previous
             self.backup=False
         if self.fault=='mixed' and len(self.commands)==30:
             status=1
@@ -182,7 +185,7 @@ def test(args,rc,msg,data=image,installed=image,answer='N',fault=None,trace=Fals
     assert r[2]==rc and msg in output and p.value==0x8f,(args,output,r[2],p.value)
     if fault in ('commitcrc','lostcommit'):
         assert p.commands==[1,2]+[3]*72+[4,1,6] and 'Backup available' in output
-        assert 'Verified  1.0' in output and 'COMMIT unconfirmed' not in output
+        assert 'Verified  '+version in output and 'COMMIT unconfirmed' not in output
         assert ('ERR 2 D 10' if fault=='commitcrc' else 'ERR 1 D 15') in output
     elif fault in ('nocommit','wrongcrc'):
         assert p.commands==[1,2]+[3]*72+[4,1] and 'COMMIT unconfirmed' in output
@@ -202,26 +205,28 @@ def test(args,rc,msg,data=image,installed=image,answer='N',fault=None,trace=Fals
         assert p.commands==[1,2]+[3]*10 and p.lost==3
     elif trace:
         assert p.commands==[1,2]+[3]*72+[4,6]
+        assert 'Installed 1.2' in output and 'File is NEWER.' in output
         Path('work/trace.json').write_text(json.dumps(p.trace))
         print('Pulses (us)',p.trace[0][:5])
     elif answer!='Y':
         assert all(x==1 for x in p.commands)
     print(args,msg,rc)
 
-test(' /P1 /info',0,'Installed 1.0',fault='retry')
+test(' /P1 /info',0,'Installed '+version,fault='retry')
 test(' /P2 /info',1,'No valid reply. CMD 1 IDX 0 ERR 1 D 15',fault='silent')
 test(' /P2 /test',0,'INFO OK. Retries 0')
 test(' /P1 /test',0,'INFO OK. Retries 4',fault='mixed')
 test(' /P1 /PROBE JOYMEGA.JM3',0,'PROBE OK. Retries 0')
-test(' /P1 JOYMEGA.JM3',0,'Verified  1.0',answer='Y',fault='lost7')
+test(' /P1 JOYMEGA.JM3',0,'Verified  '+version,answer='Y',fault='lost7')
 test(' /P2 JOYMEGA.JM3',1,'CMD 3 IDX 7 ERR 1 D 15',answer='Y',fault='silent7')
 test(' /P3 /info',1,'JMFLASH /P1')
 test(' /P1 /rollback',1,'No backup')
-test(' /P2 /rollback',0,'Verified  0.99',answer='Y',fault='backup')
+test(' /P2 /rollback',0,'Verified  1.2',answer='Y',fault='backup')
 test(' /P1 /run',0,'Starting adapter',answer='Y')
 test(' /P1 /CHECK JOYMEGA.JM3',0,'Same version and CRC32')
 test(' /P1 /CHECK JOYMEGA.JM3',2,'OLDER',installed=image[:6]+b'\x02'+image[7:])
-test(' /P2 /CHECK JOYMEGA.JM3',2,'NEWER',installed=image[:6]+b'\x00'+image[7:])
+test(' /P2 /CHECK JOYMEGA.JM3',2,'NEWER',installed=previous)
+test(' /P1 /CHECK JOYMEGA.JM3',2,'OLDER',data=previous)
 test(' /P2 /CHECK JOYMEGA.JM3',2,'different CRC32',installed=image[:10]+bytes(4))
 test(' /P1 JOYMEGA.JM3',1,'Cancelled')
 for bad in (image[:-1],image+b'x',image[:-1]+b'x',image[:5]+b'\x04'+image[6:]):
@@ -230,4 +235,4 @@ test(' /P1 JOYMEGA.JM3',0,'COMMIT verified via INFO.',answer='Y',fault='commitcr
 test(' /P1 JOYMEGA.JM3',0,'COMMIT verified via INFO.',answer='Y',fault='lostcommit')
 test(' /P1 JOYMEGA.JM3',3,'Same version and CRC32.',answer='Y',fault='nocommit')
 test(' /P1 JOYMEGA.JM3',2,'different CRC32',answer='Y',fault='wrongcrc')
-test(' /p2 JOYMEGA.JM3',0,'Verified  1.0',installed=image[:6]+b'\x00'+image[7:],answer='Y',trace=True,fault='late')
+test(' /p2 JOYMEGA.JM3',0,'Verified  '+version,installed=previous,answer='Y',trace=True,fault='late')

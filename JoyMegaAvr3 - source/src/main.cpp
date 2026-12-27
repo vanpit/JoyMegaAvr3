@@ -94,9 +94,13 @@
 // The producer never edits the buffer being clocked out.
 enum Mode : uint8_t { OFF, MEGADRIVE, MOUSE };
 enum : uint8_t { DX = 1, DY = 2, DZ = 4 };
+enum FrameKind : uint8_t { PAD_DATA, MOUSE_DATA, FF_PAIR };
+static constexpr uint8_t FF_LIMIT = 12;
+static volatile uint8_t ffStreak;
 struct Frame {
     uint8_t phase[8];
     uint8_t joystick;
+    FrameKind kind;
 };
 static volatile Frame frames[2];
 static volatile uint8_t published, phase, busy, consumed;
@@ -108,6 +112,16 @@ static Mode mode;
 static uint8_t EEMEM settings_phased_state_mode;
 static uint16_t storeDelay;
 static constexpr uint8_t RELEASED = 0xfc;
+static volatile uint8_t firing; // same trigger bits as Frame::joystick
+static constexpr uint16_t HALF_PERIOD_US = 41667; // Timer1, 1 MHz / (2 * 12 Hz)
+static constexpr uint8_t HOLD_HALVES = 6;         // 250 ms
+struct Autofire {
+    enum State : uint8_t { Idle, Pressed, Latched, Stopping, Blocked };
+    State state;
+    volatile uint8_t remaining;
+    bool releasing, shortTap;
+};
+static Autofire fireA, fireB;
 
 static inline __attribute__((always_inline)) void drive(uint8_t v) {
     PORTD = (PORTD & ~MSX_D_MASK) | ((v >> 5) & MSX_D_MASK);
@@ -123,14 +137,27 @@ ISR(PCINT2_vect) {
     const uint8_t old = phase;
     const bool continuing = busy && ((old ^ level) & 1);
     const uint8_t n = continuing ? ((old + 1) & 7) : level;
-    drive(frames[published].phase[n]);
+    volatile Frame &f = frames[published];
+    drive(f.phase[n]);
     phase = n;
     busy = 1;
     if (continuing) {
         clocked = true;
-        if (n == 2) consumed |= DX;
-        if (n == 4) consumed |= DY;
-        if (n == 0) consumed |= DZ;
+        if (!(n & 1) && n != 6 && f.kind != PAD_DATA) {
+            // Retire each byte only after driving its low nibble. A second
+            // read before publication must not replay mouse motion.
+            f.phase[n] &= ~MSX_C_MASK;
+            f.phase[(n-1)&7] &= ~MSX_C_MASK;
+            if (n == 2) {
+                if (consumed & DX) f.kind = MOUSE_DATA;
+                consumed |= DX;
+            } else if (n == 4) {
+                if (f.kind != FF_PAIR) ffStreak = 0;
+                else if (ffStreak < FF_LIMIT) ++ffStreak;
+                f.kind = MOUSE_DATA;
+                consumed |= DY;
+            } else consumed |= DZ;
+        }
     }
     silentTicks = 0;
 }
@@ -140,14 +167,29 @@ ISR(TIMER0_COMPA_vect) {
     busy = 0;
     if (clocked && ++silentTicks >= IDLE_TICKS) clocked = false;
     const volatile Frame &f = frames[published];
-    drive(clocked ? f.phase[PIND & 1] : f.joystick);
+    drive(clocked ? f.phase[PIND & 1] : (f.joystick & ~firing));
+}
+
+// Schedule from the last compare, not from ISR entry. Timer1 runs freely
+// through wraparound and also provides the mouse time base.
+static inline void fireEdge(Autofire &channel, uint8_t mask) {
+    if (channel.remaining) --channel.remaining;
+    firing ^= mask;
+    if (!busy && !clocked) drive(frames[published].joystick & ~firing);
+}
+ISR(TIMER1_COMPA_vect) {
+    OCR1A += HALF_PERIOD_US;
+    fireEdge(fireA, 0x40);
+}
+ISR(TIMER1_COMPB_vect) {
+    OCR1B += HALF_PERIOD_US;
+    fireEdge(fireB, 0x80);
 }
 
 static void setup();
 static void timer0_init();
 static void timer1_init();
 static void msx_out_interrupt_init();
-static inline int8_t fast_jitter_soft();
 
 struct Pad {
     bool up, down, left, right, a, b, c, start, x, y, z, select;
@@ -188,29 +230,78 @@ static Pad samplePad() {
     return p;
 }
 
-struct Motion { int8_t x, y, z; }; // X/Y in tenths, Z in steps
+struct Motion { int8_t x, y, z; }; // whole steps waiting for the host
 static Motion sent, pending;
+struct Cursor {
+    uint16_t age, fracX, fracY;
+    int8_t x, y;
+    bool slow;
+};
+static Cursor cursor;
 static uint8_t scrollAge;
 static int8_t clamp(int value, int limit) {
     return value > limit ? limit : value < -limit ? -limit : value;
 }
-static void move(const Pad &p) {
-    const int step = p.c ? 10 : 18;
-    pending.x = clamp(pending.x + (p.left - p.right) * step, 100);
-    pending.y = clamp(pending.y + (p.up - p.down) * step, 100);
-    // 120 main-loop samples, approximately half a second.
-    if (!(p.y || p.z)) scrollAge = 0;
-    else {
-        if (scrollAge < 120) ++scrollAge;
-        if (scrollAge == 1 || scrollAge == 120)
-            pending.z = clamp(pending.z + p.z - p.y, 3);
+static constexpr uint16_t NORMAL_DELAY = 18;  // 60 ms at 300 Hz
+static constexpr uint16_t SLOW_DELAY = 60;    // 200 ms
+static constexpr uint16_t FULL_SPEED = 276;   // 920 ms
+
+// At 300 Hz, speed in tenths of a step/s gives 1/3000 step per tick.
+// Integrate each linear segment using its speed at the tick midpoint.
+template<uint16_t start, uint16_t end, uint16_t from, uint16_t to>
+static uint16_t ramp(uint16_t tick) {
+    constexpr uint16_t duration = end - start;
+    return from + (uint32_t(to-from) * (2*(tick-start)+1) + duration) / (2*duration);
+}
+static uint16_t speed(uint16_t tick, bool slow) {
+    if (slow) return tick < SLOW_DELAY ? 0 : 200;
+    if (tick < NORMAL_DELAY) return 0;
+    if (tick < 66) return ramp<NORMAL_DELAY, 66, 400, 1000>(tick);
+    if (tick < 186) return ramp<66, 186, 1000, 3600>(tick);
+    if (tick < FULL_SPEED) return ramp<186, FULL_SPEED, 3600, 4800>(tick);
+    return 4800;
+}
+
+static void advance(int8_t dir, int8_t old, uint16_t amount,
+                    uint16_t &fraction, int8_t &steps) {
+    if (dir != old) {
+        fraction = 0;
+        steps = clamp(steps + dir, 31);
+    } else if (dir) {
+        fraction += amount;
+        while (fraction >= 3000) {
+            fraction -= 3000;
+            steps = clamp(steps + dir, 31);
+        }
     }
 }
 
-static uint8_t xy(int8_t delta) {
-    if (delta > -20 && delta < 20) return 0;
-    // Keep the existing jitter after the dead zone. Convert signed first.
-    return uint8_t((delta + 10 * fast_jitter_soft()) / 10);
+static void move(const Pad &p) {
+    const int8_t x = p.left - p.right, y = p.up - p.down;
+    Cursor &c = cursor;
+    const bool start = !(x && x == c.x) && !(y && y == c.y);
+    const bool reverse = (x && x == -c.x) || (y && y == -c.y);
+    uint16_t amount = 0;
+    if (start || reverse || p.c != c.slow) {
+        c.age = start || reverse ? 0 : (p.c ? SLOW_DELAY : NORMAL_DELAY);
+        c.fracX = c.fracY = 0;
+    } else {
+        amount = speed(c.age, p.c);
+        if (c.age < FULL_SPEED) ++c.age;
+        if (x && y) amount = (amount * 707UL + 500) / 1000;
+    }
+    advance(x, c.x, amount, c.fracX, pending.x);
+    advance(y, c.y, amount, c.fracY, pending.y);
+    c.x = x;
+    c.y = y;
+    c.slow = p.c;
+    // Repeat after half a second.
+    if (!(p.y || p.z)) scrollAge = 0;
+    else {
+        if (scrollAge < 151) ++scrollAge;
+        if (scrollAge == 1 || scrollAge == 151)
+            pending.z = clamp(pending.z + p.z - p.y, 3);
+    }
 }
 
 static uint8_t directions(uint8_t nibble) {
@@ -220,30 +311,68 @@ static uint8_t directions(uint8_t nibble) {
 static uint8_t triggers(bool first, bool second) {
     return (first ? 0 : 0x40) | (second ? 0 : 0x80);
 }
-static uint8_t speedA, speedB, tick, blink;
-static bool pressedX, pressedY, pressedMode, wasClocked;
-static bool fire(uint8_t speed) {
-    // Each period spans 64, 32 or 16 samples.
-    return speed && !(tick & (64 >> speed));
+static uint8_t blink;
+static bool pressedMode, wasClocked;
+
+template<uint8_t mask, uint8_t irq, uint8_t flag>
+static void controlFire(Autofire &ch, bool down, bool cancel) {
+    // Cancel takes precedence, even if the fire key stays down afterwards.
+    if (cancel) {
+        ch.state = Autofire::Blocked;
+        ch.releasing = false;
+    } else if (down) {
+        ch.releasing = false;
+        if (ch.state == Autofire::Idle) {
+            ch.state = Autofire::Pressed;
+            ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+                ch.remaining = HOLD_HALVES;
+                const uint16_t edge = TCNT1 + HALF_PERIOD_US;
+                if (mask == 0x40) OCR1A = edge;
+                else OCR1B = edge;
+                TIFR1 = flag;
+                firing |= mask;
+                TIMSK1 |= irq;
+                if (!busy && !clocked) PORTD &= ~((mask >> 5) & MSX_D_MASK);
+            }
+        } else if (ch.state == Autofire::Latched) {
+            ch.state = Autofire::Stopping;
+        }
+        return;
+    } else {
+        if (ch.state == Autofire::Idle || ch.state == Autofire::Latched) return;
+        // Confirm release twice, but classify the gesture at the first sample.
+        if (!ch.releasing) {
+            ch.shortTap = ch.remaining != 0;
+            ch.releasing = true;
+            return;
+        }
+        ch.releasing = false;
+        if (ch.state == Autofire::Pressed && ch.shortTap) {
+            ch.state = Autofire::Latched;
+            return;
+        }
+        ch.state = Autofire::Idle;
+    }
+    if (TIMSK1 & irq) {
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+            TIMSK1 &= ~irq;
+            firing &= ~mask;
+        }
+    }
 }
 static void controls(const Pad &p, bool active) {
+    const bool reset = active || wasClocked || p.z;
+    controlFire<0x40, _BV(OCIE1A), _BV(OCF1A)>(fireA, p.x, reset || p.a);
+    controlFire<0x80, _BV(OCIE1B), _BV(OCF1B)>(fireB, p.y, reset || p.b || p.c);
     if (active) {
-        speedA = speedB = 0;
         ++blink;
     } else {
-        ++tick;
         blink = 0;
-        if (wasClocked) pressedX = pressedY = pressedMode = true;
-        if (p.x && !pressedX) speedA = (speedA + 1) & 3;
-        if (p.y && !pressedY) speedB = (speedB + 1) & 3;
-        if (p.z || p.a) speedA = 0;
-        if (p.z || p.b || p.c) speedB = 0;
+        if (wasClocked) pressedMode = true;
         if (p.select && !pressedMode) {
             mode = mode == MOUSE ? MEGADRIVE : mode == MEGADRIVE ? OFF : MOUSE;
             storeDelay = 480;
         }
-        pressedX = p.x;
-        pressedY = p.y;
         pressedMode = p.select;
     }
     wasClocked = active;
@@ -263,19 +392,27 @@ static void publish(const Pad &p, bool active) {
     volatile Frame &f = frames[next];
     const uint8_t dir = (p.up ? 0 : 32) | (p.down ? 0 : 16)
                       | (p.left ? 0 : 8) | (p.right ? 0 : 4);
-    f.joystick = dir | triggers(p.a || p.start || fire(speedA), p.b || p.c || fire(speedB));
+    f.joystick = dir | triggers(p.a || p.start, p.b || p.c);
     Motion out = {};
+    bool defer = false;
+    f.kind = PAD_DATA;
     if (mode == MOUSE) {
         if (active) {
-            const int limit = p.c ? 20 : 100;
-            out.x = clamp(((done & DX) ? 0 : sent.x) + pending.x, limit);
-            out.y = clamp(((done & DY) ? 0 : sent.y) + pending.y, limit);
+            out.x = clamp(((done & DX) ? 0 : sent.x) + pending.x, 31);
+            out.y = clamp(((done & DY) ? 0 : sent.y) + pending.y, 31);
             out.z = clamp(((done & DZ) ? 0 : sent.z) + pending.z, 3);
         }
+        // SymbOS 4 interprets 16 consecutive FF FF pairs as a disconnect.
+        // Keep the displacement until the host actually clocks a different pair.
+        if (out.x == -1 && out.y == -1 && ffStreak >= FF_LIMIT) {
+            out.x = out.y = 0;
+            defer = true;
+        }
+        f.kind = out.x == -1 && out.y == -1 ? FF_PAIR : MOUSE_DATA;
         const uint8_t bytes[] = {
-            xy(out.x), xy(out.y),
+            uint8_t(out.x), uint8_t(out.y),
             uint8_t(16 | p.x | (p.start << 1) | (p.select << 2)),
-            uint8_t(out.z <= 1 ? out.z : out.z + fast_jitter_soft())
+            uint8_t(out.z)
         };
         const uint8_t t = triggers(p.a, p.b);
         for (uint8_t i = 0; i < 4; ++i) {
@@ -303,18 +440,20 @@ static void publish(const Pad &p, bool active) {
     if (committed) {
         sent = out;
         pending = {};
+        if (defer) pending.x = pending.y = -1;
     }
 }
 
 // A standalone application build must not leave requests in EEPROM.
 static const uint8_t versionTag[] PROGMEM = {'J','M','V','3',JM_BOARD,JM_MAJOR,JM_MINOR};
-static void checkUpdateChord(const Pad &p) {
+static void checkUpdateChord(const Pad &p, bool mouse) {
     static uint16_t held;
     if (!(p.up && p.a && p.start) || p.down || p.left || p.right) {
         held = 0;
         return;
     }
-    if (++held != 500 || pgm_read_dword(0x7ffc) != JM_BOOT_MAGIC) return;
+    held += mouse ? 5 : 6; // nominal units of 2/3 ms
+    if (held < 3000 || pgm_read_dword(0x7ffc) != JM_BOOT_MAGIC) return;
     eeprom_update_byte((uint8_t*)E2END, JM_REQUEST);
     eeprom_busy_wait();
     cli();
@@ -330,18 +469,34 @@ int main() {
     timer0_init();
     msx_out_interrupt_init();
     sei();
+    uint16_t deadline = 0;
+    uint8_t thirds = 0;
+    bool timed = false;
     for (;;) {
         const Pad p = samplePad();
-        checkUpdateChord(p);
         const bool active = clocked;
+        const bool mouse = active && mode == MOUSE;
+        checkUpdateChord(p, mouse);
         controls(p, active);
-        if (active && mode == MOUSE) move(p);
+        if (mouse) {
+            // Autofire compare interrupts are off. Keep the 300 Hz schedule
+            // across Timer1 wraps: six samples at 50 Hz, five at 60 Hz.
+            if (!timed) deadline = TCNT1;
+            move(p);
+        }
         else {
             pending = {};
+            cursor = {};
             scrollAge = 0;
         }
         publish(p, active);
-        _delay_ms(JOY_READ_SEQUENCE_INTERVAL_MS);
+        timed = mouse;
+        if (mouse) {
+            deadline += 3333;
+            if (++thirds == 3) { ++deadline; thirds = 0; }
+            if (int16_t(TCNT1 - deadline) >= 0) deadline = TCNT1 + 3333;
+            while (int16_t(TCNT1 - deadline) < 0) {}
+        } else _delay_ms(JOY_READ_SEQUENCE_INTERVAL_MS);
     }
 }
 
@@ -447,13 +602,4 @@ void setup(void) {
     uint8_t phased_state_mode_loaded = eeprom_read_byte(&settings_phased_state_mode);
 
     mode = phased_state_mode_loaded <= MOUSE ? Mode(phased_state_mode_loaded) : MOUSE;
-}
-
-static inline int8_t fast_jitter_soft(void)
-{
-    uint8_t t = TCNT1L & 0x07;   // 0..7
-
-    if (t < 6) return 0;         // 6/8 = 75%
-    if (t == 6) return -1;       // 1/8 = 12.5%
-    return 1;                    // 1/8 = 12.5%
 }
