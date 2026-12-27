@@ -2,7 +2,10 @@
 #include <util/delay.h>
 #include <avr/interrupt.h>
 #include <avr/eeprom.h>
-#include <stdlib.h>
+#include <util/atomic.h>
+#include <avr/pgmspace.h>
+#include <avr/wdt.h>
+#include "version.h"
 
 // MSX CONNECTOR
 
@@ -87,494 +90,257 @@
 #define LED_BLUE_PORT PORTD
 #define LED_BLUE_DDR DDRD
 
-// GLOBAL VARIABLES
+// One byte carries directions in PC2..5 and the two trigger levels in bits 6..7.
+// The producer never edits the buffer being clocked out.
+enum Mode : uint8_t { OFF, MEGADRIVE, MOUSE };
+enum : uint8_t { DX = 1, DY = 2, DZ = 4 };
+struct Frame {
+    uint8_t phase[8];
+    uint8_t joystick;
+};
+static volatile Frame frames[2];
+static volatile uint8_t published, phase, busy, consumed;
+static volatile bool clocked;
+static uint16_t silentTicks;
+static constexpr uint16_t IDLE_TICKS = 700;  // 700 * 1.44 ms
+static constexpr uint8_t MSX_OUT_SEQUENCE_TIMEOUT_CNTS = 45;
+static Mode mode;
+static uint8_t EEMEM settings_phased_state_mode;
+static uint16_t storeDelay;
+static constexpr uint8_t RELEASED = 0xfc;
 
-#define SEQ_MSX_PHASES 8
-#define SEQ_PHASE_DEFAULT 8
-#define MSX_OUT_SEQUENCE_TIMEOUT_CNTS 45        // 45 counts of 32 us = 1440 us
+static inline __attribute__((always_inline)) void drive(uint8_t v) {
+    PORTD = (PORTD & ~MSX_D_MASK) | ((v >> 5) & MSX_D_MASK);
+    PORTC = (PORTC & ~MSX_C_MASK) | (v & MSX_C_MASK);
+}
 
-volatile uint8_t seq_msx_phase_counter = 1;
+// Normal compiler ISR saves SREG and r1 even if interrupted inside arithmetic.
+// PCIF2 is cleared on vector entry. Never acknowledge a later edge in software.
+ISR(PCINT2_vect) {
+    const uint8_t level = PIND & 1;
+    TCNT0 = 0;
+    TIFR0 = _BV(OCF0A); // discard a timeout pending for the old interval
+    const uint8_t old = phase;
+    const bool continuing = busy && ((old ^ level) & 1);
+    const uint8_t n = continuing ? ((old + 1) & 7) : level;
+    drive(frames[published].phase[n]);
+    phase = n;
+    busy = 1;
+    if (continuing) {
+        clocked = true;
+        if (n == 2) consumed |= DX;
+        if (n == 4) consumed |= DY;
+        if (n == 0) consumed |= DZ;
+    }
+    silentTicks = 0;
+}
 
-// JOYMEGA state variables, true = not pressed, false = pressed (because of pull-ups)
+ISR(TIMER0_COMPA_vect) {
+    if (PCIFR & _BV(PCIF2)) return;
+    busy = 0;
+    if (clocked && ++silentTicks >= IDLE_TICKS) clocked = false;
+    const volatile Frame &f = frames[published];
+    drive(clocked ? f.phase[PIND & 1] : f.joystick);
+}
 
-bool joy_up_state = true;
-bool joy_down_state = true;
-bool joy_left_state = true;
-bool joy_right_state = true;
-bool joy_trg_a_state = true;
-bool joy_trg_b_state = true;
-bool joy_trg_c_state = true;
-bool joy_trg_x_state = true;
-bool joy_trg_y_state = true;
-bool joy_trg_z_state = true;
-bool joy_trg_start_state = true;
-bool joy_trg_mode_state = true;
+static void setup();
+static void timer0_init();
+static void timer1_init();
+static void msx_out_interrupt_init();
+static inline int8_t fast_jitter_soft();
 
-bool joy_is_3_keys = false;
-bool joy_is_6_keys = false;
+struct Pad {
+    bool up, down, left, right, a, b, c, start, x, y, z, select;
+};
+static inline void th(bool high) {
+    if (high) PORTD |= _BV(JOY_THSEL);
+    else PORTD &= ~_BV(JOY_THSEL);
+    _delay_us(JOY_READ_PHASE_LENGTH_US);
+}
 
-volatile uint8_t msx_portc_phase[SEQ_MSX_PHASES];
-volatile uint8_t msx_portd_phase[SEQ_MSX_PHASES];
+static Pad samplePad() {
+    Pad p = {};
+    th(true);
+    uint8_t b = ~PINB, d = ~PIND;
+    p.up = d & _BV(JOY_UP);
+    p.down = d & _BV(JOY_DOWN);
+    p.left = b & _BV(JOY_LEFT);
+    p.right = b & _BV(JOY_RIGHT);
+    p.b = b & _BV(JOY_TRG1AB);
+    p.c = b & _BV(JOY_TRG2CSTART);
+    th(false);
+    b = ~PINB;
+    p.a = b & _BV(JOY_TRG1AB);
+    p.start = b & _BV(JOY_TRG2CSTART);
+    th(true); th(false); th(true); th(false);
+    const bool six = !(PIND & 0xc0) && !(PINB & 3);
+    th(true);
+    if (six) {
+        b = ~PINB;
+        d = ~PIND;
+        p.x = b & _BV(JOY_LEFT);
+        p.select = b & _BV(JOY_RIGHT);
+        p.z = d & _BV(JOY_UP);
+        p.y = d & _BV(JOY_DOWN);
+    }
+    th(false);
+    PORTD |= _BV(JOY_THSEL);
+    return p;
+}
 
-volatile uint8_t portc_phase_full[SEQ_MSX_PHASES];
+struct Motion { int8_t x, y, z; }; // X/Y in tenths, Z in steps
+static Motion sent, pending;
+static uint8_t scrollAge;
+static int8_t clamp(int value, int limit) {
+    return value > limit ? limit : value < -limit ? -limit : value;
+}
+static void move(const Pad &p) {
+    const int step = p.c ? 10 : 18;
+    pending.x = clamp(pending.x + (p.left - p.right) * step, 100);
+    pending.y = clamp(pending.y + (p.up - p.down) * step, 100);
+    // 120 main-loop samples, approximately half a second.
+    if (!(p.y || p.z)) scrollAge = 0;
+    else {
+        if (scrollAge < 120) ++scrollAge;
+        if (scrollAge == 1 || scrollAge == 120)
+            pending.z = clamp(pending.z + p.z - p.y, 3);
+    }
+}
 
-volatile bool led_red_state = false;
-volatile bool led_blue_state = false;
+static uint8_t xy(int8_t delta) {
+    if (delta > -20 && delta < 20) return 0;
+    // Keep the existing jitter after the dead zone. Convert signed first.
+    return uint8_t((delta + 10 * fast_jitter_soft()) / 10);
+}
 
-#define DEFAULT_STATE_TIMEOUT_CYCLES 700     // number of cycles after which default state is re-entered if no MSX OUT change occurs (700 cycles = 700 * 1440 us = 1008000 us)
-
-volatile bool default_state = true;
-volatile uint16_t default_state_counter = 0;
-
-#define PHASED_STATE_MODE_OFF 0
-#define PHASED_STATE_MODE_MEGADRIVE 1
-#define PHASED_STATE_MODE_MOUSE 2
-
-volatile uint8_t phased_state_mode = PHASED_STATE_MODE_MOUSE;
-volatile bool phased_mode_changed = true;
-
-#define MAX_MOUSE_XY_SPEED 10
-#define MAX_MOUSE_SLOW_XY_SPEED 2
-#define MAX_MOUSE_XY_MIN_SPEED 2
-
-#define MOUSE_XY_STEP 1.8
-#define MOUSE_SLOW_XY_STEP 1
-
-#define MOUSE_Z_STEP 1
-
-#define MAX_MOUSE_Z_SPEED 1
-
-#define MAX_MOUSE_Z_LONGPRESS_SPEED 3
-
-#define MOUSE_DZ_LONGPRESS_THRESHOLD_CYCLES 120     // number of cycles after which long-press is registered for Z axis in mouse mode (120 cycles = 120 * 1440 us = 172800 us)
-volatile uint8_t mouse_dz_counter_longpress = 0;
-
-volatile float mouse_dx = 0;
-volatile float mouse_dy = 0;
-volatile float mouse_dz = 0;
-
-volatile uint8_t led_blink_counter = 0;
-
-#define AUTOFIRE_SPEED_DISABLED 0
-#define AUTOFIRE_SPEED_SLOW 1           // 3.75 clicks per second (1 click per 512 cycles)
-#define AUTOFIRE_SPEED_MEDIUM 2         // 7.5 clicks per second (1 click per 256 cycles)
-#define AUTOFIRE_SPEED_FAST 3           // 15 clicks per second (1 click per 128 cycles)
-
-volatile uint8_t default_mode_autofire_counter = 0;
-volatile uint8_t default_mode_trg_1_autofire = AUTOFIRE_SPEED_DISABLED;
-volatile uint8_t default_mode_trg_2_autofire = AUTOFIRE_SPEED_DISABLED;
-volatile bool default_mode_trg_1_autofire_fire = false;
-volatile bool default_mode_trg_2_autofire_fire = false;
-volatile bool default_mode_trg_1_autofire_mode_changed = false;
-volatile bool default_mode_trg_2_autofire_mode_changed = false;
-
-// Allocate variable in EEPROM
-uint8_t EEMEM settings_phased_state_mode = 0x00; 
-uint16_t phased_state_mode_store_counter = 0x0000;
-#define PHASED_STATE_MODE_STORE_CYCLES 480          // about 2 seconds with 4 ms JOY read sequence interval
-
-void setup(void);
-void timer0_init(void);
-void timer1_init(void);
-void read_joy_states(uint8_t);
-void set_th_high(void);
-void set_th_low(void);
-void build_msx_phase_buffers_default_mode(void);
-void build_msx_phase_buffers_megadrive_mode(void);
-void build_msx_phase_buffers_mouse_mode(void);
-void build_msx_phase_buffers_off_mode(void);
-void msx_out_interrupt_init(void);
-void disable_and_reset_autofire(void);
-static inline int8_t fast_jitter_soft(void);
-
-ISR(TIMER0_COMPA_vect)
-{
-
-    if (MSX_OUT_PIN & (1 << MSX_OUT)) {
-        PORTD = (PORTD & ~MSX_D_MASK) | msx_portd_phase[1];
-        PORTC = portc_phase_full[1];
-        seq_msx_phase_counter = 0;
+static uint8_t directions(uint8_t nibble) {
+    return ((nibble & 1) << 5) | ((nibble & 2) << 3)
+         | ((nibble & 4) << 1) | ((nibble & 8) >> 1);
+}
+static uint8_t triggers(bool first, bool second) {
+    return (first ? 0 : 0x40) | (second ? 0 : 0x80);
+}
+static uint8_t speedA, speedB, tick, blink;
+static bool pressedX, pressedY, pressedMode, wasClocked;
+static bool fire(uint8_t speed) {
+    // Each period spans 64, 32 or 16 samples.
+    return speed && !(tick & (64 >> speed));
+}
+static void controls(const Pad &p, bool active) {
+    if (active) {
+        speedA = speedB = 0;
+        ++blink;
     } else {
-        PORTD = (PORTD & ~MSX_D_MASK) | msx_portd_phase[0];
-        PORTC = portc_phase_full[0];
-        seq_msx_phase_counter = 1;
-    }
-
-    if (!default_state) {
-
-        if (default_state_counter == 0) {                       // read sequence just ended (not default state and counter is 0)
-            mouse_dx = 0;
-            mouse_dy = 0;
-            mouse_dz = 0;
+        ++tick;
+        blink = 0;
+        if (wasClocked) pressedX = pressedY = pressedMode = true;
+        if (p.x && !pressedX) speedA = (speedA + 1) & 3;
+        if (p.y && !pressedY) speedB = (speedB + 1) & 3;
+        if (p.z || p.a) speedA = 0;
+        if (p.z || p.b || p.c) speedB = 0;
+        if (p.select && !pressedMode) {
+            mode = mode == MOUSE ? MEGADRIVE : mode == MEGADRIVE ? OFF : MOUSE;
+            storeDelay = 480;
         }
-
-        if (++default_state_counter >= DEFAULT_STATE_TIMEOUT_CYCLES) {
-            default_state = true;
-            default_state_counter = 0;
-        }
-
+        pressedX = p.x;
+        pressedY = p.y;
+        pressedMode = p.select;
     }
-
-    PCIFR = (1 << PCIF2);
+    wasClocked = active;
+    const bool on = !active || (blink & 128);
+    if (on && mode != MEGADRIVE && !(active && mode == OFF)) PORTC |= _BV(LED_RED);
+    else PORTC &= ~_BV(LED_RED);
+    if (on && mode != MOUSE && !(active && mode == OFF)) PORTD |= _BV(LED_BLUE);
+    else PORTD &= ~_BV(LED_BLUE);
+    if (storeDelay && !p.select && !--storeDelay)
+        eeprom_update_byte(&settings_phased_state_mode, mode);
 }
 
-ISR(PCINT2_vect, ISR_NAKED)
-{
-    asm volatile(
-        // save used regs + SREG
-        "push r24              \n\t"
-        "push r25              \n\t"
-        "push r30              \n\t"
-        "push r31              \n\t"
-        "in   r24, __SREG__    \n\t"
-        "push r24              \n\t"
-
-        // r24 = seq
-        "lds  r24, seq_msx_phase_counter \n\t"
-
-        // ----- PORTD = (PORTD & ~MSX_D_MASK) | msx_portd_phase[seq]
-
-        "ldi  r30, lo8(msx_portd_phase)  \n\t"
-        "ldi  r31, hi8(msx_portd_phase)  \n\t"
-        "add  r30, r24                   \n\t"
-        "adc  r31, __zero_reg__          \n\t"
-        "ld   r25, Z                     \n\t" // r25 = msx_portd_phase[seq]
-
-        "in   r30, %[portd]              \n\t"
-        "andi r30, 0xF9                  \n\t" // WARNING: hardcoded for MSX_TRG_1=PD1 and MSX_TRG_2=PD2; 0xF9 = ~(PD1 | PD2)
-        "or   r30, r25                   \n\t"
-        "out  %[portd], r30              \n\t"
-
-        // ----- PORTC = portc_phase_full[seq]
-
-        "ldi  r30, lo8(portc_phase_full) \n\t"
-        "ldi  r31, hi8(portc_phase_full) \n\t"
-        "add  r30, r24                   \n\t"
-        "adc  r31, __zero_reg__          \n\t"
-        "ld   r25, Z                     \n\t"
-        "out  %[portc], r25              \n\t"
-
-        // ----- seq = (seq + 1) & 7
-
-        "inc  r24                        \n\t"
-        "andi r24, 7                     \n\t"
-        "sts  seq_msx_phase_counter, r24 \n\t"
-
-        // default_state = false
-        "clr r30                         \n\t"
-        "sts default_state, r30          \n\t"
-
-        // default_state_counter = 0
-        "clr r30                           \n\t"
-        "sts default_state_counter, r30    \n\t"
-        "sts default_state_counter+1, r30  \n\t"
-
-        // ----- TCNT0 = 0
-
-        "out  %[tcnt0], __zero_reg__     \n\t"
-
-        // ----- clear PCIF2 pending flag
-
-        "ldi  r24, %[pcif2_mask]         \n\t"
-        "out  %[pcifr], r24              \n\t"
-
-        // restore SREG + regs
-        "pop  r24              \n\t"
-        "out  __SREG__, r24    \n\t"
-        "pop  r31              \n\t"
-        "pop  r30              \n\t"
-        "pop  r25              \n\t"
-        "pop  r24              \n\t"
-        "reti                  \n\t"
-        :
-        : [portd] "I" (_SFR_IO_ADDR(PORTD)),
-          [portc] "I" (_SFR_IO_ADDR(PORTC)),
-          [tcnt0] "I" (_SFR_IO_ADDR(TCNT0)),
-          [pcifr] "I" (_SFR_IO_ADDR(PCIFR)),
-          [pcif2_mask] "M" (1 << PCIF2)
-    );
+static void publish(const Pad &p, bool active) {
+    if (busy) return; // pending input stays owned by the producer
+    const uint8_t done = consumed;
+    const uint8_t next = published ^ 1;
+    volatile Frame &f = frames[next];
+    const uint8_t dir = (p.up ? 0 : 32) | (p.down ? 0 : 16)
+                      | (p.left ? 0 : 8) | (p.right ? 0 : 4);
+    f.joystick = dir | triggers(p.a || p.start || fire(speedA), p.b || p.c || fire(speedB));
+    Motion out = {};
+    if (mode == MOUSE) {
+        if (active) {
+            const int limit = p.c ? 20 : 100;
+            out.x = clamp(((done & DX) ? 0 : sent.x) + pending.x, limit);
+            out.y = clamp(((done & DY) ? 0 : sent.y) + pending.y, limit);
+            out.z = clamp(((done & DZ) ? 0 : sent.z) + pending.z, 3);
+        }
+        const uint8_t bytes[] = {
+            xy(out.x), xy(out.y),
+            uint8_t(16 | p.x | (p.start << 1) | (p.select << 2)),
+            uint8_t(out.z <= 1 ? out.z : out.z + fast_jitter_soft())
+        };
+        const uint8_t t = triggers(p.a, p.b);
+        for (uint8_t i = 0; i < 4; ++i) {
+            f.phase[2*i+1] = directions(bytes[i] >> 4) | t;
+            f.phase[(2*i+2)&7] = directions(bytes[i]) | t;
+        }
+    } else if (mode == MEGADRIVE) {
+        const uint8_t bc = triggers(p.b,p.c), as = triggers(p.a,p.start);
+        f.phase[0] = f.phase[2] = f.phase[4] = dir | bc;
+        f.phase[1] = f.phase[3] = f.phase[7] = (dir & 0x30) | as;
+        f.phase[5] = as;
+        f.phase[6] = (p.z ? 0 : 32) | (p.y ? 0 : 16)
+                   | (p.x ? 0 : 8) | (p.select ? 0 : 4) | bc;
+    } else {
+        for (uint8_t n = 0; n < 8; ++n) f.phase[n] = RELEASED;
+    }
+    bool committed = false;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        if (!busy && consumed == done && clocked == active) {
+            published = next;
+            consumed = 0;
+            committed = true;
+        }
+    }
+    if (committed) {
+        sent = out;
+        pending = {};
+    }
 }
 
-int main(void)
-{
+// A standalone application build must not leave requests in EEPROM.
+static const uint8_t versionTag[] PROGMEM = {'J','M','V','3',JM_BOARD,JM_MAJOR,JM_MINOR};
+static void checkUpdateChord(const Pad &p) {
+    static uint16_t held;
+    if (!(p.up && p.a && p.start) || p.down || p.left || p.right) {
+        held = 0;
+        return;
+    }
+    if (++held != 500 || pgm_read_dword(0x7ffc) != JM_BOOT_MAGIC) return;
+    eeprom_update_byte((uint8_t*)E2END, JM_REQUEST);
+    eeprom_busy_wait();
+    cli();
+    wdt_enable(WDTO_15MS);
+    for (;;) {}
+}
+
+int main() {
+    asm volatile("" : : "r" (versionTag));
     setup();
-    timer0_init();
     timer1_init();
+    publish(Pad{}, false);
+    timer0_init();
     msx_out_interrupt_init();
-
     sei();
-
-    while (1) {
-
-        set_th_high();
-        _delay_us(JOY_READ_PHASE_LENGTH_US);
-        read_joy_states(0);     // Phase 0: read UP, DOWN, LEFT, RIGHT, TRG_B, TRG_C
-
-        set_th_low();
-        _delay_us(JOY_READ_PHASE_LENGTH_US);
-        read_joy_states(1);     // Phase 1: read TRG_A, TRG_START
-
-        set_th_high();
-        _delay_us(JOY_READ_PHASE_LENGTH_US);
-
-        set_th_low();
-        _delay_us(JOY_READ_PHASE_LENGTH_US);
-
-        set_th_high();
-        _delay_us(JOY_READ_PHASE_LENGTH_US);
-
-        set_th_low();
-        _delay_us(JOY_READ_PHASE_LENGTH_US);
-        read_joy_states(5);     // Phase 5: 3/6 keys detection
-
-        set_th_high();
-        _delay_us(JOY_READ_PHASE_LENGTH_US);
-        read_joy_states(6);     // Phase 6: if 6 keys, read TRG_X, TRG_Y, TRG_Z, TRG_MODE
-
-        set_th_low();
-        _delay_us(JOY_READ_PHASE_LENGTH_US);
-
-        set_th_high();
-
-        if (default_state) {
-
-            default_mode_autofire_counter++;
-
-            if (phased_state_mode == PHASED_STATE_MODE_MOUSE) {
-                led_red_state = true;
-                led_blue_state = false;
-            } else if (phased_state_mode == PHASED_STATE_MODE_MEGADRIVE) {
-                led_red_state = false;
-                led_blue_state = true;
-            } else {
-                led_red_state = true;
-                led_blue_state = true;
-            }
-            
-            led_blink_counter = 0;
-
-        } else if (phased_state_mode == PHASED_STATE_MODE_MOUSE) {
-
-            led_blink_counter++;
-            if (led_blink_counter & (1 << 7)) {
-                led_red_state = true;
-            } else {
-                led_red_state = false;
-            }
-            led_blue_state = false;
-
-        } else if (phased_state_mode == PHASED_STATE_MODE_MEGADRIVE) {
-
-            led_blink_counter++;
-            led_red_state = false;
-            if (led_blink_counter & (1 << 7)) {
-                led_blue_state = true;
-            } else {
-                led_blue_state = false;
-            }
-
-        } else {
-
-            led_red_state = false;
-            led_blue_state = false;
-            
+    for (;;) {
+        const Pad p = samplePad();
+        checkUpdateChord(p);
+        const bool active = clocked;
+        controls(p, active);
+        if (active && mode == MOUSE) move(p);
+        else {
+            pending = {};
+            scrollAge = 0;
         }
-
-        if (led_red_state) {
-            LED_RED_PORT |= (1 << LED_RED);
-        } else {
-            LED_RED_PORT &= ~(1 << LED_RED);
-        }
-
-        if (led_blue_state) {
-            LED_BLUE_PORT |= (1 << LED_BLUE);
-        } else {
-            LED_BLUE_PORT &= ~(1 << LED_BLUE);
-        }
-
-        if (default_state) {
-
-            if (!joy_trg_x_state && !default_mode_trg_1_autofire_mode_changed) {
-                switch (default_mode_trg_1_autofire){
-                    case AUTOFIRE_SPEED_SLOW:
-                        default_mode_trg_1_autofire = AUTOFIRE_SPEED_MEDIUM;
-                        default_mode_trg_1_autofire_fire = false;
-                        break;
-                    case AUTOFIRE_SPEED_MEDIUM:
-                        default_mode_trg_1_autofire = AUTOFIRE_SPEED_FAST;
-                        default_mode_trg_1_autofire_fire = false;
-                        break;
-                    case AUTOFIRE_SPEED_FAST:
-                        default_mode_trg_1_autofire = AUTOFIRE_SPEED_DISABLED;
-                        default_mode_trg_1_autofire_fire = false;
-                        break;
-                    case AUTOFIRE_SPEED_DISABLED:
-                        default_mode_trg_1_autofire = AUTOFIRE_SPEED_SLOW;
-                        default_mode_trg_1_autofire_fire = false;
-                        break;
-                    default:
-                        default_mode_trg_1_autofire = AUTOFIRE_SPEED_DISABLED;
-                        default_mode_trg_1_autofire_fire = false;
-                        break;
-                }
-                default_mode_trg_1_autofire_mode_changed = true;
-            } else if (joy_trg_x_state) {
-                default_mode_trg_1_autofire_mode_changed = false;
-            }
-
-            if (!joy_trg_y_state && !default_mode_trg_2_autofire_mode_changed) {
-                switch (default_mode_trg_2_autofire){
-                    case AUTOFIRE_SPEED_SLOW:
-                        default_mode_trg_2_autofire = AUTOFIRE_SPEED_MEDIUM;
-                        default_mode_trg_2_autofire_fire = false;
-                        break;
-                    case AUTOFIRE_SPEED_MEDIUM:
-                        default_mode_trg_2_autofire = AUTOFIRE_SPEED_FAST;
-                        default_mode_trg_2_autofire_fire = false;
-                        break;
-                    case AUTOFIRE_SPEED_FAST:
-                        default_mode_trg_2_autofire = AUTOFIRE_SPEED_DISABLED;
-                        default_mode_trg_2_autofire_fire = false;
-                        break;
-                    case AUTOFIRE_SPEED_DISABLED:
-                        default_mode_trg_2_autofire = AUTOFIRE_SPEED_SLOW;
-                        default_mode_trg_2_autofire_fire = false;
-                        break;
-                    default:
-                        default_mode_trg_2_autofire = AUTOFIRE_SPEED_DISABLED;
-                        default_mode_trg_2_autofire_fire = false;
-                        break;
-                }
-                default_mode_trg_2_autofire_mode_changed = true;
-            } else if (joy_trg_y_state) {
-                default_mode_trg_2_autofire_mode_changed = false;
-            }
-
-            if (!joy_trg_z_state) {
-                disable_and_reset_autofire();
-            }
-
-            if (!joy_trg_a_state) {
-                default_mode_trg_1_autofire = AUTOFIRE_SPEED_DISABLED;
-                default_mode_trg_1_autofire_fire = false;
-            }
-
-            if (!(joy_trg_b_state && joy_trg_c_state)) {
-                default_mode_trg_2_autofire = AUTOFIRE_SPEED_DISABLED;
-                default_mode_trg_2_autofire_fire = false;
-            }
-
-            switch (default_mode_trg_1_autofire){
-                case AUTOFIRE_SPEED_SLOW:
-                    if ((default_mode_autofire_counter & (1 << 5)) == 0) {
-                        default_mode_trg_1_autofire_fire = true;
-                    } else default_mode_trg_1_autofire_fire = false;
-                    break;
-                case AUTOFIRE_SPEED_MEDIUM:
-                    if ((default_mode_autofire_counter & (1 << 4)) == 0) {
-                        default_mode_trg_1_autofire_fire = true;
-                    } else default_mode_trg_1_autofire_fire = false;
-                    break;
-                case AUTOFIRE_SPEED_FAST:
-                    if ((default_mode_autofire_counter & (1 << 3)) == 0) {
-                        default_mode_trg_1_autofire_fire = true;
-                    } else default_mode_trg_1_autofire_fire = false;
-                    break;
-                default:
-                    default_mode_trg_1_autofire_fire = false;
-                    break;
-            }
-
-            switch (default_mode_trg_2_autofire){
-                case AUTOFIRE_SPEED_SLOW:
-                    if ((default_mode_autofire_counter & (1 << 5)) == 0) {
-                        default_mode_trg_2_autofire_fire = true;
-                    } else default_mode_trg_2_autofire_fire = false;
-                    break;
-                case AUTOFIRE_SPEED_MEDIUM:
-                    if ((default_mode_autofire_counter & (1 << 4)) == 0) {
-                        default_mode_trg_2_autofire_fire = true;
-                    } else default_mode_trg_2_autofire_fire = false;
-                    break;
-                case AUTOFIRE_SPEED_FAST:
-                    if ((default_mode_autofire_counter & (1 << 3)) == 0) {
-                        default_mode_trg_2_autofire_fire = true;
-                    } else default_mode_trg_2_autofire_fire = false;
-                    break;
-                default:
-                    default_mode_trg_2_autofire_fire = false;
-                    break;
-            }
-        }
-
-        if (default_state) {
-            if ((!joy_trg_mode_state) && (!phased_mode_changed)) {
-
-                if (phased_state_mode == PHASED_STATE_MODE_MOUSE) {
-                    phased_state_mode = PHASED_STATE_MODE_MEGADRIVE;
-                } else if (phased_state_mode == PHASED_STATE_MODE_MEGADRIVE) {
-                    phased_state_mode = PHASED_STATE_MODE_OFF;
-                } else {
-                    phased_state_mode = PHASED_STATE_MODE_MOUSE;
-                }
-
-                phased_mode_changed = true;
-
-            } else if (joy_trg_mode_state) {
-                if (phased_mode_changed) {
-                    phased_state_mode_store_counter = PHASED_STATE_MODE_STORE_CYCLES;
-                }
-                phased_mode_changed = false;
-            }
-            build_msx_phase_buffers_default_mode();
-        } else {
-            disable_and_reset_autofire();
-
-            if (phased_state_mode == PHASED_STATE_MODE_MOUSE) {
-
-                if (!joy_trg_c_state) {
-                    if (!joy_left_state && (mouse_dx < MAX_MOUSE_SLOW_XY_SPEED)) mouse_dx+=MOUSE_SLOW_XY_STEP;
-                    if (!joy_right_state && (mouse_dx > -MAX_MOUSE_SLOW_XY_SPEED)) mouse_dx-=MOUSE_SLOW_XY_STEP;
-                    if (!joy_up_state && (mouse_dy < MAX_MOUSE_SLOW_XY_SPEED)) mouse_dy+=MOUSE_SLOW_XY_STEP;
-                    if (!joy_down_state && (mouse_dy > -MAX_MOUSE_SLOW_XY_SPEED)) mouse_dy-=MOUSE_SLOW_XY_STEP;
-                } else {
-                    if (!joy_left_state && (mouse_dx < MAX_MOUSE_XY_SPEED)) mouse_dx+=MOUSE_XY_STEP;
-                    if (!joy_right_state && (mouse_dx > -MAX_MOUSE_XY_SPEED)) mouse_dx-=MOUSE_XY_STEP;
-                    if (!joy_up_state && (mouse_dy < MAX_MOUSE_XY_SPEED)) mouse_dy+=MOUSE_XY_STEP;
-                    if (!joy_down_state && (mouse_dy > -MAX_MOUSE_XY_SPEED)) mouse_dy-=MOUSE_XY_STEP;
-                }
-
-                if (mouse_dz_counter_longpress > 0 && mouse_dz_counter_longpress < MOUSE_DZ_LONGPRESS_THRESHOLD_CYCLES) mouse_dz_counter_longpress++;
-
-                if (!(joy_trg_z_state && joy_trg_y_state)) {
-                    if (mouse_dz_counter_longpress == 0) {
-                        if (!joy_trg_z_state && (mouse_dz < MAX_MOUSE_Z_SPEED)) mouse_dz += MOUSE_Z_STEP;
-                        if (!joy_trg_y_state && (mouse_dz > -MAX_MOUSE_Z_SPEED)) mouse_dz -= MOUSE_Z_STEP;
-                        mouse_dz_counter_longpress = 1;
-                    } else if (mouse_dz_counter_longpress >= MOUSE_DZ_LONGPRESS_THRESHOLD_CYCLES) {
-                        if (!joy_trg_z_state && (mouse_dz < MAX_MOUSE_Z_LONGPRESS_SPEED)) mouse_dz += MOUSE_Z_STEP;
-                        if (!joy_trg_y_state && (mouse_dz > -MAX_MOUSE_Z_LONGPRESS_SPEED)) mouse_dz -= MOUSE_Z_STEP;
-                    }
-                } else if (joy_trg_z_state && joy_trg_y_state) {
-                    mouse_dz_counter_longpress = 0;
-                }
-
-                build_msx_phase_buffers_mouse_mode();
-
-            } else if (phased_state_mode == PHASED_STATE_MODE_MEGADRIVE) {
-                build_msx_phase_buffers_megadrive_mode();
-            } else {
-                build_msx_phase_buffers_off_mode();
-            }
-        }
-
-        if (phased_state_mode_store_counter > 0) {
-            phased_state_mode_store_counter--;
-            if (phased_state_mode_store_counter == 0) {
-                eeprom_update_byte(&settings_phased_state_mode, phased_state_mode);
-            }
-        }
-
+        publish(p, active);
         _delay_ms(JOY_READ_SEQUENCE_INTERVAL_MS);
     }
 }
@@ -606,7 +372,7 @@ void timer1_init(void)
 void msx_out_interrupt_init(void)
 {
     // wczyść ewentualną flagę
-    PCIFR |= (1 << PCIF2);
+    PCIFR = (1 << PCIF2);
 
     // włącz grupę PCINT[23:16]
     PCICR |= (1 << PCIE2);
@@ -680,456 +446,7 @@ void setup(void) {
 
     uint8_t phased_state_mode_loaded = eeprom_read_byte(&settings_phased_state_mode);
 
-    if (phased_state_mode_loaded != PHASED_STATE_MODE_OFF && phased_state_mode_loaded != PHASED_STATE_MODE_MEGADRIVE && phased_state_mode_loaded != PHASED_STATE_MODE_MOUSE) {
-        phased_state_mode = PHASED_STATE_MODE_MOUSE;
-    } else {
-        phased_state_mode = phased_state_mode_loaded;
-    }
-}
-
-void set_th_high(void) {
-    JOY_THSEL_PORT |= (1 << JOY_THSEL); // JOY_THSEL jako WYSOKI
-}
-
-void set_th_low(void) {
-    JOY_THSEL_PORT &= ~(1 << JOY_THSEL); // JOY_THSEL jako NISKI
-}
-
-void read_joy_states(uint8_t joy_phase) {
-    // JOYMEGA state reading phases
-
-    switch (joy_phase)
-    {
-        case 0: // Phase 0: read UP, DOWN, LEFT, RIGHT, TRG_B, TRG_C
-
-            if (JOY_UP_PIN & (1 << JOY_UP)) {
-                joy_up_state = true;
-            } else {
-                joy_up_state = false;
-            }
-
-            if (JOY_DOWN_PIN & (1 << JOY_DOWN)) {
-                joy_down_state = true;
-            } else {
-                joy_down_state = false;
-            }
-
-            if (JOY_LEFT_PIN & (1 << JOY_LEFT)) {
-                joy_left_state = true;
-            } else {
-                joy_left_state = false;
-            }
-
-            if (JOY_RIGHT_PIN & (1 << JOY_RIGHT)) {
-                joy_right_state = true;
-            } else {
-                joy_right_state = false;
-            }
-
-            if (JOY_TRG1AB_PIN & (1 << JOY_TRG1AB)) {
-                joy_trg_b_state = true;
-            } else {
-                joy_trg_b_state = false;
-            }
-
-            if (JOY_TRG2CSTART_PIN & (1 << JOY_TRG2CSTART)) {
-                joy_trg_c_state = true;
-            } else {
-                joy_trg_c_state = false;
-            }
-
-            break;
-
-        case 1: // Phase 1: read TRG_A, TRG_START
-
-            if (JOY_TRG1AB_PIN & (1 << JOY_TRG1AB)) {
-                joy_trg_a_state = true;
-            } else {
-                joy_trg_a_state = false;
-            }
-
-            if (JOY_TRG2CSTART_PIN & (1 << JOY_TRG2CSTART)) {
-                joy_trg_start_state = true;
-            } else {
-                joy_trg_start_state = false;
-            }
-
-            break;
-
-        case 5: // Phase 5: 3/6 keys detection
-
-            if ((JOY_UP_PIN & (1 << JOY_UP)) || (JOY_DOWN_PIN & (1 << JOY_DOWN))) {
-                joy_is_6_keys = false;
-            } else {
-                joy_is_6_keys = true;
-            }
-
-            if ((JOY_LEFT_PIN & (1 << JOY_LEFT)) || (JOY_RIGHT_PIN & (1 << JOY_RIGHT))) {
-                joy_is_3_keys = false;
-            } else {
-                joy_is_3_keys = true;
-            }
-
-            break;
-
-        case 6:
-
-            if (joy_is_6_keys) {
-                if (JOY_UP_PIN & (1 << JOY_UP)) {
-                    joy_trg_z_state = true;
-                } else {
-                    joy_trg_z_state = false;
-                }
-
-                if (JOY_DOWN_PIN & (1 << JOY_DOWN)) {
-                    joy_trg_y_state = true;
-                } else {
-                    joy_trg_y_state = false;
-                }
-
-                if (JOY_LEFT_PIN & (1 << JOY_LEFT)) {
-                    joy_trg_x_state = true;
-                } else {
-                    joy_trg_x_state = false;
-                }
-
-                if (JOY_RIGHT_PIN & (1 << JOY_RIGHT)) {
-                    joy_trg_mode_state = true;
-                } else {
-                    joy_trg_mode_state = false;
-                }
-            } else {
-                joy_trg_z_state = true;
-                joy_trg_y_state = true;
-                joy_trg_x_state = true;
-                joy_trg_mode_state = true;
-            }
-
-            break;
-    
-        default:
-            break;
-    }
-}
-
-void build_msx_phase_buffers_default_mode(void)
-{
-    uint8_t c;
-    uint8_t d;
-
-    // Phase 0 / 1 = DEFAULT
-    c = 0;
-    d = 0;
-
-    if (joy_up_state)    c |= (1 << MSX_UP);
-    if (joy_down_state)  c |= (1 << MSX_DOWN);
-    if (joy_left_state)  c |= (1 << MSX_LEFT);
-    if (joy_right_state) c |= (1 << MSX_RIGHT);
-
-    if (joy_trg_a_state && joy_trg_start_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_b_state && joy_trg_c_state) d |= (1 << MSX_TRG_2);
-
-    if (default_mode_trg_1_autofire_fire) d &= ~(1 << MSX_TRG_1);
-    if (default_mode_trg_2_autofire_fire) d &= ~(1 << MSX_TRG_2);
-
-    msx_portc_phase[0] = c;
-    msx_portd_phase[0] = d;
-    msx_portc_phase[1] = c;
-    msx_portd_phase[1] = d;
-
-    portc_phase_full[0] = (PORTC & ~MSX_C_MASK) | msx_portc_phase[0];
-    portc_phase_full[1] = (PORTC & ~MSX_C_MASK) | msx_portc_phase[1];
-}
-
-void build_msx_phase_buffers_megadrive_mode(void)
-{
-    uint8_t c;
-    uint8_t d;
-
-    // Phase 0 / 2 / 4
-    c = 0;
-    d = 0;
-
-    if (joy_up_state)    c |= (1 << MSX_UP);
-    if (joy_down_state)  c |= (1 << MSX_DOWN);
-    if (joy_left_state)  c |= (1 << MSX_LEFT);
-    if (joy_right_state) c |= (1 << MSX_RIGHT);
-
-    if (joy_trg_b_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_c_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[0] = c;
-    msx_portd_phase[0] = d;
-    msx_portc_phase[2] = c;
-    msx_portd_phase[2] = d;
-    msx_portc_phase[4] = c;
-    msx_portd_phase[4] = d;
-    
-    // Phase 1 / 3 / 7
-
-    c = 0;
-    d = 0;
-    
-    if (joy_up_state)    c |= (1 << MSX_UP);
-    if (joy_down_state)  c |= (1 << MSX_DOWN);
-    c &= ~(1 << MSX_LEFT);
-    c &= ~(1 << MSX_RIGHT);
-
-    if (joy_trg_a_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_start_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[1] = c;
-    msx_portd_phase[1] = d;
-    msx_portc_phase[3] = c;
-    msx_portd_phase[3] = d;
-    msx_portc_phase[7] = c;
-    msx_portd_phase[7] = d;
-
-    // Phase 5
-
-    c = 0;
-    d = 0;
-
-    c &= ~(1 << MSX_UP);
-    c &= ~(1 << MSX_DOWN);
-    c &= ~(1 << MSX_LEFT);
-    c &= ~(1 << MSX_RIGHT);
-
-    if (joy_trg_a_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_start_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[5] = c;
-    msx_portd_phase[5] = d;
-
-    // Phase 6
-
-    c = 0;
-    d = 0;
-
-    if (joy_trg_z_state)  c |= (1 << MSX_UP);
-    if (joy_trg_y_state)  c |= (1 << MSX_DOWN);
-    if (joy_trg_x_state)  c |= (1 << MSX_LEFT);
-    if (joy_trg_mode_state)  c |= (1 << MSX_RIGHT);
-
-    if (joy_trg_b_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_c_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[6] = c;
-    msx_portd_phase[6] = d;
-
-    for (uint8_t phase = 0; phase < SEQ_MSX_PHASES; phase++) {
-        portc_phase_full[phase] = (PORTC & ~MSX_C_MASK) | msx_portc_phase[phase];
-    }
-}
-
-void build_msx_phase_buffers_mouse_mode(void)
-{
-    uint8_t c;
-    uint8_t d;
-
-    uint8_t mouse_dx_uint = (mouse_dx < MAX_MOUSE_XY_MIN_SPEED && mouse_dx > -MAX_MOUSE_XY_MIN_SPEED) ? 0 : (uint8_t)(mouse_dx + fast_jitter_soft());
-    uint8_t mouse_dy_uint = (mouse_dy < MAX_MOUSE_XY_MIN_SPEED && mouse_dy > -MAX_MOUSE_XY_MIN_SPEED) ? 0 : (uint8_t)(mouse_dy + fast_jitter_soft());
-    uint8_t mouse_dz_uint = (mouse_dz <= MAX_MOUSE_Z_SPEED) ? (uint8_t)(mouse_dz) : (uint8_t)(mouse_dz + fast_jitter_soft());
-
-    bool x0 = (mouse_dx_uint >> 0) & 1;
-    bool x1 = (mouse_dx_uint >> 1) & 1;
-    bool x2 = (mouse_dx_uint >> 2) & 1;
-    bool x3 = (mouse_dx_uint >> 3) & 1;
-    bool x4 = (mouse_dx_uint >> 4) & 1;
-    bool x5 = (mouse_dx_uint >> 5) & 1;
-    bool x6 = (mouse_dx_uint >> 6) & 1;
-    bool x7 = (mouse_dx_uint >> 7) & 1;
-
-    bool y0 = (mouse_dy_uint >> 0) & 1;
-    bool y1 = (mouse_dy_uint >> 1) & 1;
-    bool y2 = (mouse_dy_uint >> 2) & 1;
-    bool y3 = (mouse_dy_uint >> 3) & 1;
-    bool y4 = (mouse_dy_uint >> 4) & 1;
-    bool y5 = (mouse_dy_uint >> 5) & 1;
-    bool y6 = (mouse_dy_uint >> 6) & 1;
-    bool y7 = (mouse_dy_uint >> 7) & 1;
-
-    bool z0 = (mouse_dz_uint >> 0) & 1;
-    bool z1 = (mouse_dz_uint >> 1) & 1;
-    bool z2 = (mouse_dz_uint >> 2) & 1;
-    bool z3 = (mouse_dz_uint >> 3) & 1;
-    bool z4 = (mouse_dz_uint >> 4) & 1;
-    bool z5 = (mouse_dz_uint >> 5) & 1;
-    bool z6 = (mouse_dz_uint >> 6) & 1;
-    bool z7 = (mouse_dz_uint >> 7) & 1;
-
-    bool b3_0 = joy_trg_x_state?0:1;
-    bool b3_1 = joy_trg_start_state?0:1;
-    bool b3_2 = joy_trg_mode_state?0:1;
-    bool b3_3 = 0;
-
-    bool b3_4 = 1;
-    bool b3_5 = 0;
-    bool b3_6 = 0;
-    bool b3_7 = 0;
-
-    // Phase 1
-    c = 0;
-    d = 0;
-
-    if (x4)  c |= (1 << MSX_UP);
-    if (x5)  c |= (1 << MSX_DOWN);
-    if (x6)  c |= (1 << MSX_LEFT);
-    if (x7)  c |= (1 << MSX_RIGHT);
-
-    if (joy_trg_a_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_b_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[1] = c;
-    msx_portd_phase[1] = d;
-    
-    // Phase 2
-
-    c = 0;
-    d = 0;
-    
-    if (x0)  c |= (1 << MSX_UP);
-    if (x1)  c |= (1 << MSX_DOWN);
-    if (x2)  c |= (1 << MSX_LEFT);
-    if (x3)  c |= (1 << MSX_RIGHT);
-
-    if (joy_trg_a_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_b_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[2] = c;
-    msx_portd_phase[2] = d;
-
-    // Phase 3
-    c = 0;
-    d = 0;
-
-    if (y4)  c |= (1 << MSX_UP);
-    if (y5)  c |= (1 << MSX_DOWN);
-    if (y6)  c |= (1 << MSX_LEFT);
-    if (y7)  c |= (1 << MSX_RIGHT);
-
-    if (joy_trg_a_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_b_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[3] = c;
-    msx_portd_phase[3] = d;
-
-    // Phase 4
-
-    c = 0;
-    d = 0;
-    
-    if (y0)  c |= (1 << MSX_UP);
-    if (y1)  c |= (1 << MSX_DOWN);
-    if (y2)  c |= (1 << MSX_LEFT);
-    if (y3)  c |= (1 << MSX_RIGHT);
-
-    if (joy_trg_a_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_b_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[4] = c;
-    msx_portd_phase[4] = d;
-
-    // Phase 5
-    c = 0;
-    d = 0;
-
-    if (b3_4)  c |= (1 << MSX_UP);
-    if (b3_5)  c |= (1 << MSX_DOWN);
-    if (b3_6)  c |= (1 << MSX_LEFT);
-    if (b3_7)  c |= (1 << MSX_RIGHT);
-
-    if (joy_trg_a_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_b_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[5] = c;
-    msx_portd_phase[5] = d;
-
-    // Phase 6
-    c = 0;
-    d = 0;
-
-    if (b3_0)  c |= (1 << MSX_UP);
-    if (b3_1)  c |= (1 << MSX_DOWN);
-    if (b3_2)  c |= (1 << MSX_LEFT);
-    if (b3_3)  c |= (1 << MSX_RIGHT);
-
-    if (joy_trg_a_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_b_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[6] = c;
-    msx_portd_phase[6] = d;
-
-    // Phase 7
-    c = 0;
-    d = 0;
-
-    if (z4)  c |= (1 << MSX_UP);
-    if (z5)  c |= (1 << MSX_DOWN);
-    if (z6)  c |= (1 << MSX_LEFT);
-    if (z7)  c |= (1 << MSX_RIGHT);
-
-    if (joy_trg_a_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_b_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[7] = c;
-    msx_portd_phase[7] = d;
-
-    // Phase 0
-    c = 0;
-    d = 0;
-
-    if (z0)  c |= (1 << MSX_UP);
-    if (z1)  c |= (1 << MSX_DOWN);
-    if (z2)  c |= (1 << MSX_LEFT);
-    if (z3)  c |= (1 << MSX_RIGHT);
-
-    if (joy_trg_a_state) d |= (1 << MSX_TRG_1);
-    if (joy_trg_b_state) d |= (1 << MSX_TRG_2);
-
-    msx_portc_phase[0] = c;
-    msx_portd_phase[0] = d;
-
-    for (uint8_t phase = 0; phase < SEQ_MSX_PHASES; phase++) {
-        portc_phase_full[phase] = (PORTC & ~MSX_C_MASK) | msx_portc_phase[phase];
-    }
-}
-
-void build_msx_phase_buffers_off_mode(void)
-{
-    uint8_t c;
-    uint8_t d;
-
-    // Phases 0 - 7
-    c = 0;
-    d = 0;
-
-    c |= (1 << MSX_UP);
-    c |= (1 << MSX_DOWN);
-    c |= (1 << MSX_LEFT);
-    c |= (1 << MSX_RIGHT);
-
-    d |= (1 << MSX_TRG_1);
-    d |= (1 << MSX_TRG_2);
-
-    for (uint8_t phase = 0; phase < SEQ_MSX_PHASES; phase++) {
-        msx_portc_phase[phase] = c;
-        msx_portd_phase[phase] = d;
-    }
-
-    for (uint8_t phase = 0; phase < SEQ_MSX_PHASES; phase++) {
-        portc_phase_full[phase] = (PORTC & ~MSX_C_MASK) | msx_portc_phase[phase];
-    }
-}
-
-
-void disable_and_reset_autofire(void) {
-    default_mode_trg_1_autofire = AUTOFIRE_SPEED_DISABLED;
-    default_mode_trg_2_autofire = AUTOFIRE_SPEED_DISABLED;
-    default_mode_trg_1_autofire_mode_changed = false;
-    default_mode_trg_2_autofire_mode_changed = false;
-    default_mode_trg_1_autofire_fire = false;
-    default_mode_trg_2_autofire_fire = false;
+    mode = phased_state_mode_loaded <= MOUSE ? Mode(phased_state_mode_loaded) : MOUSE;
 }
 
 static inline int8_t fast_jitter_soft(void)

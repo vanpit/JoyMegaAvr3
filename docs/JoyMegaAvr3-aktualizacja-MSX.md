@@ -1,5 +1,7 @@
 # JoyMegaAvr3 · Aktualizacja firmware’u z Nextor DOS przez port joysticka
 
+> Dokument historyczny. Implementację i obowiązującą składnię poleceń opisuje [Firmware 1.0](Firmware-1.0.md). W JMFLASH 1.0 wybór portu podaje się jako pierwszy argument.
+
 **Ocena wykonalności dla obecnej płytki.** Projekt daje wystarczające połączenia i pojemność Flash. Zalecam jednorazową instalację bootloadera przez ISP, a później aktualizacje samej aplikacji z MSX. Nie przewiduję lutowania dodatkowych elementów. Przed wdrożeniem trzeba potwierdzić transmisję na sprzęcie i zmieścić bootloader w 4096 bajtach.
 
 To projekt techniczny. Nazwy plików, polecenia, protokół i układ pamięci są propozycją. Nie powstały jeszcze wykonywalne programy aktualizujące. Nie przeprogramowano adaptera.

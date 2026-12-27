@@ -1,0 +1,6 @@
+# Preserve the exact bytes of the ISP and MSX packages on all platforms.
+dist/**/FACTORY.HEX -text
+dist/**/JMFLASH.COM binary
+dist/**/JOYMEGA.JM3 binary
+dist/**/UPDATE.BAT binary
+dist/**/SHA256SUMS.txt text eol=lf
