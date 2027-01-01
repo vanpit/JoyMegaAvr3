@@ -115,8 +115,8 @@ recovery.send(request(6),5);
 for(let i=1;i<=74;i++)recovery.send(trace[i]);
 assert.deepEqual(recovery.flash,original);
 console.log('SPM failure and installation without a valid slot OK');
-const prev=process.argv[2]||'1.2';
-assert.ok(['1.0','1.1','1.2'].includes(prev));
+const prev=process.argv[2]||'1.4';
+assert.ok(['1.0','1.1','1.2','1.3','1.4'].includes(prev));
 const old=factory('dist/'+prev+'/ISP/FACTORY.HEX');
 assert.deepEqual(old.subarray(0x7000),original.subarray(0x7000));
 assert.deepEqual(old.subarray(0,size),fs.readFileSync('dist/'+prev+'/MSX/JOYMEGA.JM3').subarray(16));
@@ -147,7 +147,7 @@ assert.deepEqual(machine(s.flash,'normal').flash.subarray(0,size),old.subarray(0
 console.log('Interrupted transfer and duplicate page OK');
 for(let i=3;i<74;i++)s.send(trace[i]);
 const ack=s.send(trace[74]);
-assert.deepEqual([...ack.subarray(8,10)],[1,3]);assert.equal(ack[15],1);
+assert.deepEqual([...ack.subarray(8,10)],[1,5]);assert.equal(ack[15],1);
 assert.equal(ack.readUInt32LE(10),image.readUInt32LE(10));
 assert.deepEqual(s.flash.subarray(0,size),image.subarray(16));
 assert.deepEqual(s.flash.subarray(0x7000),original.subarray(0x7000));
@@ -161,4 +161,4 @@ assert.deepEqual([...out.subarray(8,10)],prev.split('.').map(Number));assert.equ
 assert.equal(out.readUInt32LE(10),crc32(old.subarray(0,size)));
 assert.deepEqual(rollback.flash.subarray(0,size),old.subarray(0,size));
 s.send(trace[75]);s.us(15000);assert.equal(s.c.pc,0);
-console.log('Factory '+prev+' -> 1.3, rollback to '+prev+' and RUN OK');
+console.log('Factory '+prev+' -> 1.5, rollback to '+prev+' and RUN OK');

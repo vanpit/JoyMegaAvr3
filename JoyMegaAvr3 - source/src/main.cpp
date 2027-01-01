@@ -116,7 +116,7 @@ static volatile uint8_t firing; // same trigger bits as Frame::joystick
 static constexpr uint16_t HALF_PERIOD_US = 41667; // Timer1, 1 MHz / (2 * 12 Hz)
 static constexpr uint8_t HOLD_HALVES = 6;         // 250 ms
 struct Autofire {
-    enum State : uint8_t { Idle, Pressed, Latched, Stopping, Blocked };
+    enum State : uint8_t { Idle, Pressed, Latched, Stopping };
     State state;
     volatile uint8_t remaining;
     bool releasing, shortTap;
@@ -192,7 +192,7 @@ static void timer1_init();
 static void msx_out_interrupt_init();
 
 struct Pad {
-    bool up, down, left, right, a, b, c, start, x, y, z, select;
+    bool up, down, left, right, a, b, c, start, x, y, z, select, six;
 };
 static inline void th(bool high) {
     if (high) PORTD |= _BV(JOY_THSEL);
@@ -215,9 +215,9 @@ static Pad samplePad() {
     p.a = b & _BV(JOY_TRG1AB);
     p.start = b & _BV(JOY_TRG2CSTART);
     th(true); th(false); th(true); th(false);
-    const bool six = !(PIND & 0xc0) && !(PINB & 3);
+    p.six = !(PIND & 0xc0) && !(PINB & 3);
     th(true);
-    if (six) {
+    if (p.six) {
         b = ~PINB;
         d = ~PIND;
         p.x = b & _BV(JOY_LEFT);
@@ -312,13 +312,46 @@ static uint8_t triggers(bool first, bool second) {
     return (first ? 0 : 0x40) | (second ? 0 : 0x80);
 }
 static uint8_t blink;
-static bool pressedMode, wasClocked;
+static bool wasClocked;
+
+// Only local toggles are filtered. Keep the host packets and update chord raw.
+struct ToggleKey {
+    uint8_t samples;
+    bool armed;
+    bool read(bool down, bool cancel) {
+        if (cancel) {
+            armed = false;
+            samples = 0;
+        } else if (down == armed) {
+            if (samples < 3) ++samples;
+            if (samples == 3) {
+                if (armed) return true;
+                armed = true;
+                samples = 0;
+            }
+        } else samples = 0;
+        return false;
+    }
+};
+static ToggleKey keyX, keyY, keyMode;
+
+static bool startupGuard() {
+    // Timer1 runs at 1 MHz. Each loop samples it well within one wrap.
+    static uint16_t last;
+    static uint32_t elapsed;
+    if (elapsed < 500000UL) {
+        const uint16_t now = TCNT1;
+        elapsed += uint16_t(now - last);
+        last = now;
+    }
+    return elapsed < 500000UL;
+}
 
 template<uint8_t mask, uint8_t irq, uint8_t flag>
 static void controlFire(Autofire &ch, bool down, bool cancel) {
     // Cancel takes precedence, even if the fire key stays down afterwards.
     if (cancel) {
-        ch.state = Autofire::Blocked;
+        ch.state = Autofire::Idle;
         ch.releasing = false;
     } else if (down) {
         ch.releasing = false;
@@ -361,19 +394,33 @@ static void controlFire(Autofire &ch, bool down, bool cancel) {
     }
 }
 static void controls(const Pad &p, bool active) {
-    const bool reset = active || wasClocked || p.z;
-    controlFire<0x40, _BV(OCIE1A), _BV(OCF1A)>(fireA, p.x, reset || p.a);
-    controlFire<0x80, _BV(OCIE1B), _BV(OCF1B)>(fireB, p.y, reset || p.b || p.c);
+    static uint8_t missing;
+    if (p.six) missing = 0;
+    else if (missing < 12) ++missing;
+    const bool guard = startupGuard() || active || wasClocked;
+    const bool reset = guard || p.z || missing == 12;
+    const bool cancelA = reset || p.a, cancelB = reset || p.b || p.c;
+    // Once pressed, let controlFire debounce release (including a one-scan gap).
+    const bool x = keyX.read(p.x, !p.six || cancelA) ||
+        (p.x && (fireA.state == Autofire::Pressed || fireA.state == Autofire::Stopping));
+    const bool y = keyY.read(p.y, !p.six || cancelB) ||
+        (p.y && (fireB.state == Autofire::Pressed || fireB.state == Autofire::Stopping));
+    // A missing ID is not a release. Stop a held gesture instead of
+    // converting a link interruption into a latched burst.
+    controlFire<0x40, _BV(OCIE1A), _BV(OCF1A)>(fireA, x,
+        cancelA || (!p.six && fireA.state != Autofire::Latched));
+    controlFire<0x80, _BV(OCIE1B), _BV(OCF1B)>(fireB, y,
+        cancelB || (!p.six && fireB.state != Autofire::Latched));
+    const bool change = keyMode.read(p.select, guard || !p.six);
     if (active) {
         ++blink;
     } else {
         blink = 0;
-        if (wasClocked) pressedMode = true;
-        if (p.select && !pressedMode) {
+        if (change) {
+            keyMode = {};
             mode = mode == MOUSE ? MEGADRIVE : mode == MEGADRIVE ? OFF : MOUSE;
             storeDelay = 480;
         }
-        pressedMode = p.select;
     }
     wasClocked = active;
     const bool on = !active || (blink & 128);
@@ -461,10 +508,46 @@ static void checkUpdateChord(const Pad &p, bool mouse) {
     for (;;) {}
 }
 
+// Called once, with interrupts disabled. No host edge or pad state from
+// this interval may become a transaction, gesture or update request.
+static void stabilize() {
+    for (uint8_t i = 0; i < 10; ++i) {
+        PORTC |= _BV(LED_RED);
+        PORTD |= _BV(LED_BLUE);
+        _delay_ms(100);
+        PORTC &= ~_BV(LED_RED);
+        PORTD &= ~_BV(LED_BLUE);
+        _delay_ms(100);
+    }
+
+    TIMSK1 = 0;
+    fireA = {};
+    fireB = {};
+    firing = 0;
+    keyX = keyY = keyMode = {};
+    published = phase = busy = consumed = ffStreak = 0;
+    clocked = false;
+    silentTicks = 0;
+    for (volatile Frame &f : frames) {
+        for (volatile uint8_t &v : f.phase) v = RELEASED;
+        f.joystick = RELEASED;
+        f.kind = PAD_DATA;
+    }
+
+    // Exercise the full receiver handshake for 50 ms without forwarding
+    // these samples. Timer1 also starts the existing 500 ms toggle guard.
+    timer1_init();
+    for (uint8_t i = 0; i < 12; ++i) {
+        (void)samplePad();
+        _delay_ms(JOY_READ_SEQUENCE_INTERVAL_MS);
+    }
+    while (TCNT1 < 50000U) {}
+}
+
 int main() {
     asm volatile("" : : "r" (versionTag));
     setup();
-    timer1_init();
+    stabilize();
     publish(Pad{}, false);
     timer0_init();
     msx_out_interrupt_init();
@@ -543,33 +626,12 @@ void setup(void) {
     CLKPR = (1 << CLKPCE); // odblokowanie zmiany preskalera
     CLKPR = 0;             // dzielnik = 1, taktowanie 8 MHz
 
-    // LED setup
-
-    LED_RED_DDR |= (1 << LED_RED);   // LED_RED jako wyjście (czerwony)
-    LED_RED_PORT |= (1 << LED_RED); // LED_RED jako WYSOKI (czerwony włączony)
-
-    LED_BLUE_DDR |= (1 << LED_BLUE);   // LED_BLUE jako wyjście (niebieski)
-    LED_BLUE_PORT |= (1 << LED_BLUE); // LED_BLUE jako WYSOKI (niebieski włączony)
-
-    // MSX connector setup
-
-    MSX_UP_DDR |= (1 << MSX_UP); // MSX UP jako wyjście
-    MSX_UP_PORT |= (1 << MSX_UP); // MSX UP OUT jako WYSOKI
-
-    MSX_DOWN_DDR |= (1 << MSX_DOWN); // MSX DOWN jako wyjście
-    MSX_DOWN_PORT |= (1 << MSX_DOWN); // MSX DOWN OUT jako WYSOKI
-
-    MSX_LEFT_DDR |= (1 << MSX_LEFT); // MSX LEFT jako wyjście
-    MSX_LEFT_PORT |= (1 << MSX_LEFT); // MSX LEFT OUT jako WYSOKI
-
-    MSX_RIGHT_DDR |= (1 << MSX_RIGHT); // MSX RIGHT jako wyjście
-    MSX_RIGHT_PORT |= (1 << MSX_RIGHT); // MSX RIGHT OUT jako WYSOKI
-
-    MSX_TRG_1_DDR |= (1 << MSX_TRG_1); // MSX TRG_1 jako wyjście
-    MSX_TRG_1_PORT |= (1 << MSX_TRG_1); // MSX TRG_1 OUT jako WYSOKI
-
-    MSX_TRG_2_DDR |= (1 << MSX_TRG_2); // MSX TRG_2 jako wyjście
-    MSX_TRG_2_PORT |= (1 << MSX_TRG_2); // MSX TRG_2 OUT jako WYSOKI
+    // Preload active-low outputs and TH before enabling drivers. A DDR-first
+    // write would briefly simulate a press or a falling edge on TH.
+    PORTC |= MSX_C_MASK | _BV(LED_RED);
+    PORTD |= MSX_D_MASK | _BV(LED_BLUE) | _BV(JOY_THSEL);
+    DDRC |= MSX_C_MASK | _BV(LED_RED);
+    DDRD |= MSX_D_MASK | _BV(LED_BLUE) | _BV(JOY_THSEL);
 
     MSX_OUT_DDR &= ~(1 << MSX_OUT); // MSX OUT jako wejście
     MSX_OUT_PORT &= ~(1 << MSX_OUT); // MSX OUT bez podciągania
@@ -594,9 +656,6 @@ void setup(void) {
     JOY_TRG2CSTART_DDR &= ~(1 << JOY_TRG2CSTART); // JOY_TRG2CSTART jako wejście
     JOY_TRG2CSTART_PORT |= (1 << JOY_TRG2CSTART); // JOY_TRG2CSTART z podciąganiem
     
-    JOY_THSEL_DDR |= (1 << JOY_THSEL); // JOY_THSEL jako wyjście
-    JOY_THSEL_PORT |= (1 << JOY_THSEL); // JOY_THSEL jako WYSOKI
-
     // Load settings from EEPROM
 
     uint8_t phased_state_mode_loaded = eeprom_read_byte(&settings_phased_state_mode);

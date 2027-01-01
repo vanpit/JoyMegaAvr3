@@ -1,6 +1,6 @@
 #pragma once
 #define JM_MAJOR 1
-#define JM_MINOR 3
+#define JM_MINOR 5
 #define JM_BOARD 3
 #define JM_PROTOCOL 1
 #define JM_BOOT_MAGIC 0x31424d4aUL

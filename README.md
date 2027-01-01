@@ -2,7 +2,17 @@ JoyMegaAvr3
 
 Sega Mega Drive joypad to MSX adapter based on AVR MCU
 
-## Firmware 1.3 and JMFLASH 1.0.3
+## Firmware 1.5 and JMFLASH 1.0.3
+
+Both LEDs flash together 10 times while the application waits two seconds
+before polling the pad. MSX outputs stay released through the following
+50 ms of receiver scans. X, Y and MODE toggles become available after
+about 2.5 seconds and three released samples. See the [1.5 notes and tests](docs/Firmware-1.5.md)
+in Polish. Hardware validation is pending.
+
+Version 1.4 filters X, Y and MODE to prevent accidental toggles during startup.
+Loss of the six-button ID for 12 scans clears autofire. See the
+[1.4 notes and tests](docs/Firmware-1.4.md) in Polish. Hardware validation is pending.
 
 Version 1.3 shortens the pause after the initial mouse step from 120 to 60 ms
 and raises the starting speed to 40 steps/s. Hold C for the same precision
@@ -25,9 +35,9 @@ The [1.0 release](dist/1.0) remains available.
 
 | Task | Files |
 |---|---|
-| First installation via ISP | [FACTORY.HEX](dist/1.3/ISP/FACTORY.HEX) contains the application, recovery copy and resident bootloader. Follow the fuse and backup instructions before use. |
-| Update from Nextor DOS | Copy [JMFLASH.COM](dist/1.3/MSX/JMFLASH.COM), [JOYMEGA.JM3](dist/1.3/MSX/JOYMEGA.JM3) and [UPDATE.BAT](dist/1.3/MSX/UPDATE.BAT) to one directory. |
-| Verify the download | [SHA-256 checksums](dist/1.3/SHA256SUMS.txt) |
+| First installation via ISP | [FACTORY.HEX](dist/1.5/ISP/FACTORY.HEX) contains the application, recovery copy and resident bootloader. Follow the fuse and backup instructions before use. |
+| Update from Nextor DOS | Copy [JMFLASH.COM](dist/1.5/MSX/JMFLASH.COM), [JOYMEGA.JM3](dist/1.5/MSX/JOYMEGA.JM3) and [UPDATE.BAT](dist/1.5/MSX/UPDATE.BAT) to one directory. |
+| Verify the download | [SHA-256 checksums](dist/1.5/SHA256SUMS.txt) |
 
 Hold **A + START + UP** until the red and blue LEDs alternate. Release the
 buttons, then use `JMFLASH /P1 /INFO` and `JMFLASH /P1 /CHECK JOYMEGA.JM3`.

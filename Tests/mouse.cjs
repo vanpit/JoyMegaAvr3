@@ -47,10 +47,11 @@ function measure(direction,hz,slow){
     }
     return data;
   }
-  until(16000);active=true;pad();packet(16000);
+  const start=2052000*8; // after receiver stabilization and discarded scans
+  until(start);active=true;pad();packet(start);
   const result=[];
   for(let i=1;i<=frames;i++){
-    const p=packet(16000+i*8000000/hz);
+    const p=packet(start+i*8000000/hz);
     const val=n=>((p[n]&15)<<4)|(p[n+1]&15);
     result.push([val(0),val(2),val(4),val(6)]);
   }

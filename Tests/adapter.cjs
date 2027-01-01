@@ -1,6 +1,6 @@
 const a=require('avr8js'),fs=require('fs'),eq=require('assert/strict').deepEqual;
 const image=fs.readFileSync('work/app.bin');
-function board(mode=2,program=image){
+function board(mode=2,program=image,initial="",cold=false){
   const flash=new Uint16Array(16384);
   new Uint8Array(flash.buffer).set(program);
   const cpu=new a.CPU(flash,2048), mem=cpu.data;
@@ -10,9 +10,14 @@ function board(mode=2,program=image){
   new a.AVREEPROM(cpu,ee);
   new a.AVRTimer(cpu,a.timer0Config);
   new a.AVRTimer(cpu,a.timer1Config);
-  let high=false, phase=0, keys='',armed=false;
+  let high=false, phase=0, keys=initial;
   function pad(s=keys){
     keys=s;
+    if(keys==='none'){
+      for(const pin of [0,1,2,7]) b.setPin(pin,true);
+      for(const pin of [6,7]) d.setPin(pin,true);
+      return;
+    }
     const k=x=>keys.includes(x);
     const ext=phase===6, low=phase%2;
     b.setPin(0,ext?!k('X'):phase===7||(!low&&!k('L')));
@@ -25,7 +30,7 @@ function board(mode=2,program=image){
   pad();
   d.addListener((v,old)=>{
     if(!((v^old)&32))return;
-    if(armed)phase=(phase+1)%8;
+    if((old&32)||phase)phase=(phase+1)%8;
     pad();
   });
   function us(t){
@@ -42,13 +47,43 @@ function board(mode=2,program=image){
     for(let i=0;i<n;i++){edge();us(delay);p.push(read());us(50-delay);}
     return p;
   }
-  us(2000);armed=true;
+  if(!cold)us(program===image?2052000:2000);
   function untilPC(word){
     const deadline=cpu.cycles+40000;
     while(cpu.pc!==word && cpu.cycles<deadline){a.avrInstruction(cpu);cpu.tick();}
     eq(cpu.pc,word);
   }
-  return {cpu,mem,d,pad,us,edge,read,packet,ee,untilPC,flash};
+  return {cpu,mem,c,d,pad,us,edge,read,packet,ee,untilPC,flash};
+}
+{
+  // Observe the entire application startup, including DDR transitions.
+  const s=board(2,image,'UASBXYM',true),red=[],blue=[],fall=[];
+  const time=()=>s.cpu.cycles/8;
+  s.c.addListener((v,old)=>{
+    if((v^old)&2)red.push(time());
+    eq(s.mem[0x27]&0x3c&~v,0);
+  });
+  s.d.addListener((v,old)=>{
+    if((v^old)&8)blue.push(time());
+    if((old&32)&&!(v&32))fall.push(time());
+    eq(s.mem[0x2a]&6&~v,0);
+  });
+  for(let i=0;i<20;i++){
+    s.us(99000);eq(s.read(),63);eq(s.mem[0x2b]&32,32);
+    eq(s.packet(),Array(8).fill(63));s.us(590);
+  }
+  eq(fall.length,0);eq(red.length,20);eq(blue.length,20);
+  for(let i=0;i<20;i++){
+    eq(Math.abs(red[i]-blue[i])<2,true);
+    eq(Math.abs(red[i]-100000*i)<500,true);
+  }
+  s.us(49000);
+  eq(fall.length,48);eq(fall[0]>=2000000&&fall[0]<2000500,true);
+  eq(s.read(),63);eq(s.ee.memory[1023],255);
+  s.pad('');s.us(4000);
+  eq(fall.length,52);eq(fall[48]>=2050000&&fall[48]<2050500,true);
+  eq(s.read(),63);eq(s.ee.memory[0],2);quiet(s,600);
+  console.log('10 synchronized flashes, first TH and normal scan (us)',fall[0],fall[48]);
 }
 {
   // Inject the interrupted arithmetic state before the first ISR instruction.
@@ -159,7 +194,7 @@ function mouse(program=image){
     eq(before-after>=50,true);
     eq(after>=80&&after<=110,true);
     eq(fine,repeat(old,'RC'));
-    console.log('Second step',hz,'Hz: 1.2',before,'ms, 1.3',after,'ms, C',fine,'ms');
+    console.log('Second step',hz,'Hz: 1.2',before,'ms, 1.5',after,'ms, C',fine,'ms');
   }
 }
 {
@@ -252,6 +287,9 @@ for(const hz of [50,60]){
   s.pad('');s.us(19600);eq(motion(s),[0,0,16,0]);
 }
 console.log('Single steps, partial reads, wheel, FF guard, acceleration and precision OK');
+function ready(mode=2){
+  const s=board(mode);s.us(540000);return s;
+}
 // Capture the two active-low trigger outputs at instruction resolution.
 function monitor(s) {
   const edges=[[],[]];
@@ -272,10 +310,10 @@ function quiet(s,ms=120){
   eq(log,[[],[]]);
 }
 {
-  const s=board(),[x,y]=monitor(s);
+  const s=ready(),[x,y]=monitor(s);
   keys(s,'X',65);keys(s,'',51);keys(s,'Y',68);keys(s,'',2060);
   for(const [edges,offset] of [[x,0],[y,116000]]){
-    eq(edges[0][0]>=offset && edges[0][0]<offset+5500,true,JSON.stringify(edges[0]));
+    eq(edges[0][0]>=offset+8000 && edges[0][0]<offset+14500,true,JSON.stringify(edges[0]));
     eq(edges.length>=50,true);
     for(let i=1;i<edges.length;i++){
       const dt=edges[i][0]-edges[i-1][0];
@@ -299,7 +337,7 @@ function quiet(s,ms=120){
   keys(s,'XY',55);keys(s,'',20);quiet(s);
 }
 for(const duration of [80,235,265,580]){
-  const s=board(),[x,y]=monitor(s);
+  const s=ready(),[x,y]=monitor(s);
   keys(s,'XY',duration);
   eq(x.length>=2&&y.length>=2,true);
   keys(s,'',15);
@@ -312,14 +350,14 @@ for(const duration of [80,235,265,580]){
   quiet(s);
 }
 for(const [trigger,cancel,bit] of [['X','A',16],['Y','B',32],['Y','C',32]]){
-  const s=board();
+  const s=ready();
   keys(s,trigger,65);
   keys(s,trigger+cancel,95);eq(s.read()&bit,0);
   keys(s,trigger,20);quiet(s,300);
   keys(s,'',20);quiet(s);
 }
 {
-  const s=board();
+  const s=ready();
   keys(s,'XY',60);keys(s,'',80);
   keys(s,'A',30);keys(s,'',25);
   const [a,b]=monitor(s);keys(s,'',150);
@@ -327,10 +365,49 @@ for(const [trigger,cancel,bit] of [['X','A',16],['Y','B',32],['Y','C',32]]){
   keys(s,'Z',15);keys(s,'',25);quiet(s);
 }
 {
-  const s=board(1);
+  const s=ready(1);
   keys(s,'XY',15);
   eq(s.packet(),[51,63,51,63,48,57,51,63]);
   keys(s,'XY',1100);quiet(s);
   keys(s,'',20);quiet(s);
 }
-console.log("Adapter regression tests OK");
+{
+  // Same first scan, then all receiver pins high. Reproduce the 1.3 fault.
+  const old=fs.readFileSync('dist/1.3/MSX/JOYMEGA.JM3').subarray(16);
+  const before=board(2,old,'Y');
+  before.pad('none');
+  const [a,b]=monitor(before);before.us(600000);
+  eq(a,[]);eq(b.length>=14,true);
+  for(const key of ['Y','X','XYM','none']){
+    const s=board(2,image,key);
+    s.pad('none');quiet(s,610);eq(s.ee.memory[0],2);
+    eq(s.mem[0x28]&2,2);eq(s.mem[0x2b]&8,0);
+  }
+}
+{
+  const s=board(2,image,'XYM');
+  quiet(s,650);s.pad('');quiet(s,2200);eq(s.ee.memory[0],2);
+  keys(s,'XYM',6);s.pad('');quiet(s,2200);eq(s.ee.memory[0],2);
+  keys(s,'XY',40);keys(s,'',30);
+  const [x,y]=monitor(s);s.us(140000);
+  eq(x.length>=3&&y.length>=3,true);
+  keys(s,'none',65);quiet(s);
+  s.pad('XY');quiet(s);s.pad('');quiet(s);
+  keys(s,'Y',40);keys(s,'none',5);keys(s,'Y',60);s.pad('');quiet(s);
+}
+{
+  const s=board();
+  keys(s,'LAB',12);eq(s.read(),11);
+  keys(s,'SC',12);eq(s.read(),15);
+  keys(s,'',300);keys(s,'XYM',60);s.pad('');quiet(s,2200);
+  eq(s.ee.memory[0],2);
+}
+{
+  const s=ready();
+  keys(s,'Y',80);keys(s,'',5);keys(s,'Y',240);
+  keys(s,'',20);quiet(s);
+  keys(s,'Y',40);keys(s,'',40);keys(s,'none',12);
+  const [,y]=monitor(s);keys(s,'',180);eq(y.length>=4,true);
+  keys(s,'Z',20);quiet(s);
+}
+console.log("Startup, transient inputs, unplug, reconnect and adapter regression tests OK");

@@ -11,9 +11,9 @@ env = {}
 exec(Path(skoolkit.simulator.__file__).read_text(encoding="utf-8").replace("> 0x3FFF", ">= 0"),env)
 com = Path('work/JMFLASH.COM').read_bytes()
 image = Path('work/release/MSX/JOYMEGA.JM3').read_bytes()
-previous = Path('dist/1.2/MSX/JOYMEGA.JM3').read_bytes()
+previous = Path('dist/1.4/MSX/JOYMEGA.JM3').read_bytes()
 version = f'{image[6]}.{image[7]}'
-assert version=='1.3' and previous[6:8]==bytes([1,2])
+assert version=='1.5' and previous[6:8]==bytes([1,4])
 
 def frame(b):
     return b+struct.pack('<H',binascii.crc_hqx(b,65535))
@@ -205,7 +205,7 @@ def test(args,rc,msg,data=image,installed=image,answer='N',fault=None,trace=Fals
         assert p.commands==[1,2]+[3]*10 and p.lost==3
     elif trace:
         assert p.commands==[1,2]+[3]*72+[4,6]
-        assert 'Installed 1.2' in output and 'File is NEWER.' in output
+        assert 'Installed 1.4' in output and 'File is NEWER.' in output
         Path('work/trace.json').write_text(json.dumps(p.trace))
         print('Pulses (us)',p.trace[0][:5])
     elif answer!='Y':
@@ -221,7 +221,7 @@ test(' /P1 JOYMEGA.JM3',0,'Verified  '+version,answer='Y',fault='lost7')
 test(' /P2 JOYMEGA.JM3',1,'CMD 3 IDX 7 ERR 1 D 15',answer='Y',fault='silent7')
 test(' /P3 /info',1,'JMFLASH /P1')
 test(' /P1 /rollback',1,'No backup')
-test(' /P2 /rollback',0,'Verified  1.2',answer='Y',fault='backup')
+test(' /P2 /rollback',0,'Verified  1.4',answer='Y',fault='backup')
 test(' /P1 /run',0,'Starting adapter',answer='Y')
 test(' /P1 /CHECK JOYMEGA.JM3',0,'Same version and CRC32')
 test(' /P1 /CHECK JOYMEGA.JM3',2,'OLDER',installed=image[:6]+b'\x02'+image[7:])
